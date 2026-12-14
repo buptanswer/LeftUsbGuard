@@ -18,15 +18,18 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Compile LeftUsbGuard.exe (x64) & Run Self-Test
+      - name: Compile LeftUsbGuard.exe (AnyCPU) & Run Self-Test
         shell: powershell
         run: |
           powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -RunSelfTest
 
-      - name: Verify CLI --help and --list-ports
+      - name: Verify CLI --help, --version and --list-ports
         shell: powershell
         run: |
+          [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
           (& .\LeftUsbGuard.exe --help | Out-String).TrimEnd()
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          (& .\LeftUsbGuard.exe --version | Out-String).TrimEnd()
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           (& .\LeftUsbGuard.exe --list-ports | Out-String).TrimEnd()
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -34,7 +37,7 @@ jobs:
       - name: Upload executable artifact
         uses: actions/upload-artifact@v4
         with:
-          name: LeftUsbGuard-win-x64
+          name: LeftUsbGuard-win
           path: LeftUsbGuard.exe
           retention-days: 30
 

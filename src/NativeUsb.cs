@@ -24,6 +24,7 @@ namespace LeftUsbGuard
         private const uint IOCTL_USB_GET_NODE_INFORMATION = 0x00220408;
         private const uint IOCTL_USB_GET_NODE_CONNECTION_INFORMATION_EX = 0x00220448;
         private const uint IOCTL_USB_GET_NODE_CONNECTION_INFORMATION_EX_V2 = 0x0022045C;
+        private const uint IOCTL_USB_GET_PORT_CONNECTOR_PROPERTIES = 0x00220458;
         private const uint IOCTL_STORAGE_GET_DEVICE_NUMBER = 0x002D1080;
 
         private const uint FILE_DEVICE_DISK = 0x00000007;
@@ -125,6 +126,23 @@ namespace LeftUsbGuard
             public bool OperatingAtSuperSpeed;
             public bool OperatingAtSuperSpeedPlus;
             public bool SuperSpeedCapable;
+        }
+
+        private class PortConnectorInfo
+        {
+            public bool Accessible;
+            public bool IsUserConnectable;
+            public bool HasMultipleCompanions;
+            public bool IsTypeC;
+            public int CompanionPortNumber;
+            public string CompanionHubSymLink = string.Empty;
+        }
+
+        private class PortConnectorRecord
+        {
+            public UsbPortSummary Port;
+            public PortConnectorInfo Connector;
+            public string OwnHubSymLink;
         }
 
         [DllImport("user32.dll", SetLastError = true)]
@@ -253,8 +271,6 @@ namespace LeftUsbGuard
                 if (string.Equals(hub.LocationPathPci, wujie.HubLocationPath, StringComparison.OrdinalIgnoreCase))
                 {
                     wujie.HubInstanceId = hub.InstanceId;
-                    if (!string.IsNullOrWhiteSpace(hub.LocationPathAcpi))
-                        wujie.PortLocationPathAcpi = hub.LocationPathAcpi + "#ACPI(PRT" + wujie.PortNumber + ")";
                     return wujie;
                 }
             }
@@ -264,6 +280,7 @@ namespace LeftUsbGuard
         public static List<UsbHubSummary> EnumerateAllUsbPorts()
         {
             var result = new List<UsbHubSummary>();
+            var connectorRecords = new List<PortConnectorRecord>();
             List<HubEntry> hubs = EnumerateHubEntries();
 
             foreach (HubEntry hub in hubs)
@@ -304,6 +321,7 @@ namespace LeftUsbGuard
                                 for (int port = 1; port <= numPorts; port++)
                                 {
                                     ConnectionIoctlData io = QueryPortConnectionIoctl(h, port);
+                                    PortConnectorInfo connector = QueryPortConnectorProperties(h, port);
                                     var ps = new UsbPortSummary
                                     {
                                         HubInstanceId = hub.InstanceId,
@@ -317,10 +335,15 @@ namespace LeftUsbGuard
                                         PortLocationPathPci = string.IsNullOrWhiteSpace(hub.LocationPathPci)
                                             ? string.Empty
                                             : (hub.LocationPathPci + "#USB(" + port + ")"),
-                                        PortLocationPathAcpi = string.IsNullOrWhiteSpace(hub.LocationPathAcpi)
-                                            ? string.Empty
-                                            : (hub.LocationPathAcpi + "#ACPI(PRT" + port + ")"),
+                                        // ACPI node names are firmware-specific (PRT/HS/SS/...): only fill this
+                                        // from a real child device below, never from a guessed suffix.
+                                        PortLocationPathAcpi = string.Empty,
+                                        LaneSupportsUsb2 = io.PortSupportsUsb2,
+                                        LaneSupportsUsb3 = io.PortSupportsUsb3,
+                                        PortSupportsUsb2 = io.PortSupportsUsb2,
                                         PortSupportsUsb3 = io.PortSupportsUsb3,
+                                        IsTypeC = connector.IsTypeC,
+                                        CompanionPortNumber = connector.CompanionPortNumber,
                                         ConnectionStatus = io.ConnectionStatus,
                                         ConnectionStatusText = FormatConnectionStatus(io.ConnectionStatus),
                                         VendorId = io.VendorId,
@@ -331,6 +354,12 @@ namespace LeftUsbGuard
                                         DeviceIsHub = io.DeviceIsHub,
                                         DeviceAddress = io.DeviceAddress
                                     };
+                                    connectorRecords.Add(new PortConnectorRecord
+                                    {
+                                        Port = ps,
+                                        Connector = connector,
+                                        OwnHubSymLink = hub.SymLink
+                                    });
 
                                     uint childInst;
                                     if (childrenByPort.TryGetValue(port, out childInst))
@@ -395,6 +424,55 @@ namespace LeftUsbGuard
                 result.Add(summary);
             }
 
+            // Resolve companion lanes in a second pass, now that every hub/port has been scanned.
+            var hubsBySymLink = new Dictionary<string, UsbHubSummary>(StringComparer.OrdinalIgnoreCase);
+            foreach (UsbHubSummary summary in result)
+            {
+                string symKey = NormalizeSymLink(summary.SymLink);
+                if (!string.IsNullOrEmpty(symKey) && !hubsBySymLink.ContainsKey(symKey))
+                    hubsBySymLink[symKey] = summary;
+            }
+
+            foreach (PortConnectorRecord record in connectorRecords)
+            {
+                UsbPortSummary ps = record.Port;
+                PortConnectorInfo connector = record.Connector;
+                if (ps == null || connector == null || connector.CompanionPortNumber <= 0) continue;
+
+                string ownKey = NormalizeSymLink(record.OwnHubSymLink);
+                string companionKey = NormalizeSymLink(connector.CompanionHubSymLink);
+                bool companionOnOtherHub = !string.IsNullOrEmpty(companionKey) &&
+                                           !string.Equals(companionKey, ownKey, StringComparison.OrdinalIgnoreCase);
+
+                UsbHubSummary companionHub;
+                string lookupKey = companionOnOtherHub ? companionKey : ownKey;
+                if (string.IsNullOrEmpty(lookupKey) || !hubsBySymLink.TryGetValue(lookupKey, out companionHub))
+                    continue;
+
+                UsbPortSummary companionPort = null;
+                foreach (UsbPortSummary candidate in companionHub.Ports)
+                {
+                    if (candidate.PortNumber == connector.CompanionPortNumber)
+                    {
+                        companionPort = candidate;
+                        break;
+                    }
+                }
+
+                if (companionPort != null)
+                {
+                    ps.CompanionSupportsUsb3 = companionPort.LaneSupportsUsb3;
+                    ps.PortSupportsUsb2 = ps.PortSupportsUsb2 || companionPort.LaneSupportsUsb2;
+                    ps.PortSupportsUsb3 = ps.PortSupportsUsb3 || companionPort.LaneSupportsUsb3;
+                }
+
+                if (companionOnOtherHub)
+                {
+                    ps.CompanionHubInstanceId = companionHub.InstanceId;
+                    ps.CompanionHubDisplayName = companionHub.DisplayName;
+                }
+            }
+
             // Sort physical PCI hubs first, then Root Hubs before external hubs, virtual hubs last
             result.Sort((a, b) =>
             {
@@ -406,6 +484,50 @@ namespace LeftUsbGuard
             });
 
             return result;
+        }
+
+        private static bool TryQueryHubPort(
+            HubEntry hub,
+            int portNumber,
+            out ConnectionIoctlData io,
+            out PortConnectorInfo connector,
+            out string error)
+        {
+            io = new ConnectionIoctlData();
+            connector = new PortConnectorInfo();
+            error = string.Empty;
+            if (hub == null)
+            {
+                error = "未找到 USB Hub";
+                return false;
+            }
+
+            try
+            {
+                using (var h = CreateFile(hub.SymLink, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero))
+                {
+                    if (h.IsInvalid)
+                    {
+                        error = "无法打开 USB Hub，错误码 " + Marshal.GetLastWin32Error();
+                        return false;
+                    }
+
+                    io = QueryPortConnectionIoctl(h, portNumber);
+                    connector = QueryPortConnectorProperties(h, portNumber);
+                    if (!io.Accessible)
+                    {
+                        error = io.Error ?? "USB 端口查询失败";
+                        return false;
+                    }
+                    return true;
+                }
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                return false;
+            }
         }
 
         public static PortSnapshot CapturePortSnapshot(TargetPortConfig target, bool queryDiskMap)
@@ -427,7 +549,8 @@ namespace LeftUsbGuard
             snap.HubLocationPath = target.HubLocationPath ?? string.Empty;
             snap.PortLocationPath = target.ShortLocationText;
 
-            HubEntry hub = ResolveTargetHub(target);
+            List<HubEntry> hubs = EnumerateHubEntries();
+            HubEntry hub = ResolveTargetHub(target, hubs);
             if (hub == null)
             {
                 snap.HubAccessible = false;
@@ -437,55 +560,117 @@ namespace LeftUsbGuard
                 return snap;
             }
 
-            snap.RootHubPath = hub.SymLink;
             if (string.IsNullOrWhiteSpace(snap.HubLocationPath))
                 snap.HubLocationPath = hub.LocationPathPci;
 
-            // 1. Hardware IOCTL query directly to Target Hub Port
-            try
+            // 1. Query the configured (primary) logical lane and its connector pairing.
+            ConnectionIoctlData primaryIo;
+            PortConnectorInfo primaryConnector;
+            string primaryError;
+            TryQueryHubPort(hub, target.PortNumber, out primaryIo, out primaryConnector, out primaryError);
+
+            int companionPort = primaryConnector.CompanionPortNumber;
+            HubEntry companionHub = null;
+            PortConnectorInfo companionConnector = new PortConnectorInfo();
+            if (companionPort > 0)
             {
-                using (var h = CreateFile(hub.SymLink, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero))
+                string ownKey = NormalizeSymLink(hub.SymLink);
+                string companionKey = NormalizeSymLink(primaryConnector.CompanionHubSymLink);
+                if (string.IsNullOrEmpty(companionKey) ||
+                    string.Equals(companionKey, ownKey, StringComparison.OrdinalIgnoreCase))
                 {
-                    if (!h.IsInvalid)
+                    companionHub = hub;
+                }
+                else
+                {
+                    foreach (HubEntry candidate in hubs)
                     {
-                        ConnectionIoctlData io = QueryPortConnectionIoctl(h, target.PortNumber);
-                        snap.HubAccessible = io.Accessible;
-                        snap.HubError = io.Error ?? string.Empty;
-                        if (io.Accessible)
+                        if (string.Equals(NormalizeSymLink(candidate.SymLink), companionKey, StringComparison.OrdinalIgnoreCase))
                         {
-                            snap.BcdUsb = io.BcdUsb;
-                            snap.DeviceClass = io.DeviceClass;
-                            snap.VendorId = io.VendorId;
-                            snap.ProductId = io.ProductId;
-                            snap.Speed = io.Speed;
-                            snap.DeviceIsHub = io.DeviceIsHub;
-                            snap.DeviceAddress = io.DeviceAddress;
-                            snap.NumberOfOpenPipes = io.NumberOfOpenPipes;
-                            snap.ConnectionStatus = io.ConnectionStatus;
-                            snap.ConnectionStatusText = FormatConnectionStatus(io.ConnectionStatus);
-                            snap.PortSupportsUsb2 = io.PortSupportsUsb2;
-                            snap.PortSupportsUsb3 = io.PortSupportsUsb3;
-                            snap.OperatingAtSuperSpeed = io.OperatingAtSuperSpeed;
-                            snap.OperatingAtSuperSpeedPlus = io.OperatingAtSuperSpeedPlus;
-                            snap.SuperSpeedCapable = io.SuperSpeedCapable;
+                            companionHub = candidate;
+                            break;
                         }
-                    }
-                    else
-                    {
-                        snap.HubError = "无法打开 USB Hub，错误码 " + Marshal.GetLastWin32Error();
                     }
                 }
             }
-            catch (Exception ex)
+
+            ConnectionIoctlData companionIo;
+            string companionError;
+            if (companionHub != null)
+                TryQueryHubPort(companionHub, companionPort, out companionIo, out companionConnector, out companionError);
+            else
             {
-                snap.HubError = ex.Message;
+                companionIo = new ConnectionIoctlData();
+                companionError = "未解析到配对通道所在 Hub";
             }
 
-            // 2. Walk CfgMgr32 device tree under target Hub to find device at Target Port
-            var diskDevInsts = new List<uint>();
-            if (hub.DevInst != 0)
+            // Normally only one lane of a physical connector has a device. If the configured lane is idle (or
+            // merely resetting) while its companion has a device/error, follow the companion so USB2/USB3
+            // negotiation changes do not look like an empty port.
+            bool primaryConnected = primaryIo.Accessible && primaryIo.ConnectionStatus == 1;
+            bool primaryIdle = primaryIo.Accessible && primaryIo.ConnectionStatus == 0;
+            bool companionConnected = companionIo.Accessible && companionIo.ConnectionStatus == 1;
+            bool companionActive = companionIo.Accessible && companionIo.ConnectionStatus != 0;
+            bool useCompanion = companionHub != null &&
+                                ((!primaryConnected && companionConnected) || (primaryIdle && companionActive));
+
+            HubEntry activeHub = useCompanion ? companionHub : hub;
+            int activePort = useCompanion ? companionPort : target.PortNumber;
+            ConnectionIoctlData activeIo = useCompanion ? companionIo : primaryIo;
+            string activeError = useCompanion ? companionError : primaryError;
+
+            snap.ActivePortNumber = activePort;
+            snap.OnCompanionPort = useCompanion;
+            snap.CompanionPortNumber = companionPort;
+            snap.CompanionHubName = (companionHub != null && !ReferenceEquals(companionHub, hub))
+                ? companionHub.DisplayName
+                : string.Empty;
+            snap.IsTypeC = primaryConnector.IsTypeC || (companionHub != null && companionConnector.IsTypeC);
+            snap.ActiveLaneSupportsUsb3 = activeIo.Accessible && activeIo.PortSupportsUsb3;
+            snap.RootHubPath = activeHub != null ? activeHub.SymLink : hub.SymLink;
+
+            // Connector-level capability is the union of both logical lanes.
+            if (primaryIo.Accessible || companionIo.Accessible)
             {
-                uint matchedChild = FindDirectChildForPort(hub.DevInst, target);
+                snap.PortSupportsUsb2 = (primaryIo.Accessible && primaryIo.PortSupportsUsb2) ||
+                                        (companionIo.Accessible && companionIo.PortSupportsUsb2);
+                snap.PortSupportsUsb3 = (primaryIo.Accessible && primaryIo.PortSupportsUsb3) ||
+                                        (companionIo.Accessible && companionIo.PortSupportsUsb3);
+            }
+
+            snap.HubAccessible = activeIo.Accessible;
+            snap.HubError = activeIo.Accessible ? string.Empty : (activeError ?? string.Empty);
+            if (activeIo.Accessible)
+            {
+                snap.BcdUsb = activeIo.BcdUsb;
+                snap.DeviceClass = activeIo.DeviceClass;
+                snap.VendorId = activeIo.VendorId;
+                snap.ProductId = activeIo.ProductId;
+                snap.Speed = activeIo.Speed;
+                snap.DeviceIsHub = activeIo.DeviceIsHub;
+                snap.DeviceAddress = activeIo.DeviceAddress;
+                snap.NumberOfOpenPipes = activeIo.NumberOfOpenPipes;
+                snap.ConnectionStatus = activeIo.ConnectionStatus;
+                snap.ConnectionStatusText = FormatConnectionStatus(activeIo.ConnectionStatus);
+                snap.OperatingAtSuperSpeed = activeIo.OperatingAtSuperSpeed;
+                snap.OperatingAtSuperSpeedPlus = activeIo.OperatingAtSuperSpeedPlus;
+                snap.SuperSpeedCapable = activeIo.SuperSpeedCapable;
+            }
+
+            // 2. Walk CfgMgr32 device tree under the hub that owns the active lane.
+            var diskDevInsts = new List<uint>();
+            if (activeHub != null && activeHub.DevInst != 0)
+            {
+                string activePciPath = useCompanion
+                    ? (string.IsNullOrWhiteSpace(activeHub.LocationPathPci)
+                        ? string.Empty
+                        : activeHub.LocationPathPci + "#USB(" + activePort + ")")
+                    : target.PortLocationPathPci;
+                uint matchedChild = FindDirectChildForPort(
+                    activeHub.DevInst,
+                    activePort,
+                    activePciPath,
+                    useCompanion ? string.Empty : target.PortLocationPathAcpi);
                 if (matchedChild != 0)
                 {
                     PopulateFromDevNode(matchedChild, snap, diskDevInsts);
@@ -887,10 +1072,8 @@ namespace LeftUsbGuard
             return hubs;
         }
 
-        private static HubEntry ResolveTargetHub(TargetPortConfig target)
+        private static HubEntry ResolveTargetHub(TargetPortConfig target, List<HubEntry> hubs)
         {
-            List<HubEntry> hubs = EnumerateHubEntries();
-
             // 1. Exact PCI LocationPath match (most hardware-stable across Windows updates)
             if (!string.IsNullOrWhiteSpace(target.HubLocationPath))
             {
@@ -1020,6 +1203,78 @@ namespace LeftUsbGuard
             return data;
         }
 
+        private static PortConnectorInfo QueryPortConnectorProperties(SafeFileHandle hHub, int portNumber)
+        {
+            var info = new PortConnectorInfo();
+            int bufferSize = 1024;
+
+            // The first call may report ERROR_INSUFFICIENT_BUFFER together with ActualLength.
+            for (int attempt = 0; attempt < 2; attempt++)
+            {
+                IntPtr buf = Marshal.AllocHGlobal(bufferSize);
+                try
+                {
+                    for (int i = 0; i < bufferSize; i++) Marshal.WriteByte(buf, i, 0);
+                    Marshal.WriteInt32(buf, 0, portNumber); // ConnectionIndex
+                    // ActualLength and UsbPortProperties are output-only; CompanionIndex is zero-based.
+
+                    int returned;
+                    if (DeviceIoControl(hHub, IOCTL_USB_GET_PORT_CONNECTOR_PROPERTIES,
+                        buf, bufferSize, buf, bufferSize, out returned, IntPtr.Zero))
+                    {
+                        int actualLength = Marshal.ReadInt32(buf, 4);
+                        int properties = Marshal.ReadInt32(buf, 8);
+                        info.Accessible = true;
+                        info.IsUserConnectable = (properties & 0x01) != 0;
+                        info.HasMultipleCompanions = (properties & 0x04) != 0;
+                        info.IsTypeC = (properties & 0x08) != 0;
+                        info.CompanionPortNumber = (ushort)Marshal.ReadInt16(buf, 14);
+
+                        if (actualLength > 16)
+                        {
+                            int stringBytes = Math.Min(actualLength, bufferSize) - 16;
+                            int chars = stringBytes / 2;
+                            if (chars > 0)
+                            {
+                                string name = Marshal.PtrToStringUni(new IntPtr(buf.ToInt64() + 16), chars);
+                                info.CompanionHubSymLink = (name ?? string.Empty).TrimEnd('\0');
+                            }
+                        }
+                        return info;
+                    }
+
+                    int error = Marshal.GetLastWin32Error();
+                    if (error == 122 && attempt == 0)
+                    {
+                        int needed = Marshal.ReadInt32(buf, 4);
+                        if (needed > bufferSize && needed <= 65536)
+                        {
+                            bufferSize = needed;
+                            continue;
+                        }
+                    }
+                    info.Accessible = false;
+                    return info;
+                }
+                finally
+                {
+                    Marshal.FreeHGlobal(buf);
+                }
+            }
+            return info;
+        }
+
+        internal static string NormalizeSymLink(string symLink)
+        {
+            if (string.IsNullOrWhiteSpace(symLink)) return string.Empty;
+            string s = symLink.Trim();
+            if (s.StartsWith(@"\\?\", StringComparison.Ordinal))
+                s = s.Substring(4);
+            // Device interface paths use '#' separators while SetupDi detail strings use '\\'.
+            s = s.Replace('\\', '#');
+            return s.ToLowerInvariant();
+        }
+
         private static Dictionary<int, uint> MapDirectChildrenByPort(uint hubDevInst, string hubPciLoc)
         {
             var map = new Dictionary<int, uint>();
@@ -1042,7 +1297,7 @@ namespace LeftUsbGuard
             return map;
         }
 
-        private static uint FindDirectChildForPort(uint hubDevInst, TargetPortConfig target)
+        private static uint FindDirectChildForPort(uint hubDevInst, int portNumber, string portLocationPathPci, string portLocationPathAcpi)
         {
             uint child;
             if (CM_Get_Child(out child, hubDevInst, 0) != 0) return 0;
@@ -1053,11 +1308,11 @@ namespace LeftUsbGuard
                 string[] locs = GetStringListProperty(child, DEVPKEY_Device_LocationPaths);
                 foreach (string loc in locs)
                 {
-                    if (!string.IsNullOrWhiteSpace(target.PortLocationPathPci) &&
-                        string.Equals(loc, target.PortLocationPathPci, StringComparison.OrdinalIgnoreCase))
+                    if (!string.IsNullOrWhiteSpace(portLocationPathPci) &&
+                        string.Equals(loc, portLocationPathPci, StringComparison.OrdinalIgnoreCase))
                         return child;
-                    if (!string.IsNullOrWhiteSpace(target.PortLocationPathAcpi) &&
-                        string.Equals(loc, target.PortLocationPathAcpi, StringComparison.OrdinalIgnoreCase))
+                    if (!string.IsNullOrWhiteSpace(portLocationPathAcpi) &&
+                        string.Equals(loc, portLocationPathAcpi, StringComparison.OrdinalIgnoreCase))
                         return child;
                 }
 
@@ -1065,7 +1320,7 @@ namespace LeftUsbGuard
                 if (addressFallback == 0)
                 {
                     uint portAddr;
-                    if (TryGetUInt32Property(child, DEVPKEY_Device_Address, out portAddr) && portAddr == (uint)target.PortNumber)
+                    if (TryGetUInt32Property(child, DEVPKEY_Device_Address, out portAddr) && portAddr == (uint)portNumber)
                         addressFallback = child;
                 }
 

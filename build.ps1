@@ -5,9 +5,13 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-$csc = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
-if (-not (Test-Path $csc)) {
-    throw "csc.exe not found at $csc"
+$cscCandidates = @(
+    (Join-Path $env:WINDIR "Microsoft.NET\Framework64\v4.0.30319\csc.exe"),
+    (Join-Path $env:WINDIR "Microsoft.NET\Framework\v4.0.30319\csc.exe")
+)
+$csc = $cscCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+if (-not $csc) {
+    throw "csc.exe not found. Install .NET Framework 4.x or build on a Windows 10/11 machine."
 }
 
 $dir = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -50,7 +54,7 @@ $cscArgs = @(
     "/nologo",
     "/target:winexe",
     "/optimize+",
-    "/platform:x64",
+    "/platform:anycpu",
     "/codepage:65001",
     "/utf8output",
     "/warn:4",
@@ -83,9 +87,17 @@ Write-Output ("Build succeeded: {0} ({1:N0} bytes)" -f $info.FullName, $info.Len
 
 if ($RunSelfTest) {
     Write-Output ""
-    $testOutput = (& $outExe --selftest | Out-String)
-    $code = $LASTEXITCODE
-    Write-Output $testOutput.TrimEnd()
+    $previousEncoding = [Console]::OutputEncoding
+    try {
+        # The exe emits UTF-8 for redirected output; Windows PowerShell 5.1 otherwise decodes it as OEM.
+        [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+        $testOutput = (& $outExe --selftest | Out-String)
+        $code = $LASTEXITCODE
+        Write-Output $testOutput.TrimEnd()
+    }
+    finally {
+        [Console]::OutputEncoding = $previousEncoding
+    }
     if ($code -ne 0) {
         throw "Self-test failed with exit code $code"
     }

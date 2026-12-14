@@ -52,12 +52,12 @@ namespace LeftUsbGuard
         private DateTime? _enumeratingSince = null;
         private bool _reportedEnumHang = false;
         private bool _reportedResetting = false;
+        private bool _resetEpisodeReported = false;
 
         // Power / Sleep-Resume grace period (prevents false alarms on Modern Standby wake)
         private bool _isSuspended = false;
         private DateTime _resumeGraceUntil = DateTime.MinValue;
 
-        private DateTime _healthClearedAt = DateTime.MinValue;
         private HealthLevel _currentHealth = HealthLevel.Healthy;
 
         // Burst aggregation for high-frequency disk events (51 / 11 / 153 / 157 / 7 / 15)
@@ -68,6 +68,7 @@ namespace LeftUsbGuard
         private int _pendingDiskOtherCount = 0;
         private string _pendingDiskTarget = string.Empty;
         private string _pendingDiskDeviceName = string.Empty;
+        private DateTime _lastDiskFlushAt = DateTime.MinValue;
 
         private int _sessionDropCount = 0;
         private int _sessionDiskErrorCount = 0;
@@ -80,6 +81,8 @@ namespace LeftUsbGuard
         private bool _disposed = false;
 
         private static readonly Regex HarddiskRegex = new Regex(@"\\Device\\Harddisk(\d+)\\", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private static readonly Regex HarddiskLooseRegex = new Regex(@"Harddisk(\d+)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private static readonly Regex DiskTextRegex = new Regex(@"\bDisk\s+(\d+)\b|(?:磁盘|磁碟)\s*(\d+)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
         private static readonly Regex VidRegex = new Regex(@"VID[_:\s]?([0-9A-F]{4})", RegexOptions.IgnoreCase | RegexOptions.Compiled);
         private static readonly Regex PidRegex = new Regex(@"PID[_:\s]?([0-9A-F]{4})", RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
@@ -91,7 +94,7 @@ namespace LeftUsbGuard
         {
             get
             {
-                lock (_sync) { return _config; }
+                lock (_sync) { return _config.Clone(); }
             }
         }
 
@@ -136,7 +139,6 @@ namespace LeftUsbGuard
             {
                 _events.Clear();
                 _events.AddRange(loaded);
-                _healthClearedAt = DateTime.Now;
                 _currentHealth = HealthLevel.Healthy;
             }
 
@@ -159,7 +161,7 @@ namespace LeftUsbGuard
 
             // Lightweight hardware heartbeat
             int pollMs = Config.PollIntervalMs;
-            _pollTimer = new Timer(_ => ProbePort(false, "定时心跳"), null, pollMs, pollMs);
+            _pollTimer = new Timer(_ => ProbePort(false, "定时心跳", true), null, pollMs, pollMs);
 
             // 2-second burst aggregator for disk error floods
             _burstFlushTimer = new Timer(_ => FlushDiskErrorBurst(), null, 2000, 2000);
@@ -226,6 +228,18 @@ namespace LeftUsbGuard
                 _enumeratingSince = null;
                 _reportedEnumHang = false;
                 _reportedResetting = false;
+                _resetEpisodeReported = false;
+                _pendingDisk51Count = 0;
+                _pendingDisk11Count = 0;
+                _pendingDisk153Count = 0;
+                _pendingDisk157Count = 0;
+                _pendingDiskOtherCount = 0;
+                _pendingDiskTarget = string.Empty;
+                _pendingDiskDeviceName = string.Empty;
+                _lastDiskFlushAt = DateTime.MinValue;
+                _alertCooldowns.Clear();
+                _sessionDropCount = 0;
+                _sessionDiskErrorCount = 0;
                 _current = new PortSnapshot();
                 _currentHealth = HealthLevel.Healthy;
             }
@@ -282,6 +296,8 @@ namespace LeftUsbGuard
                 ProbePort(true, "手动自检");
                 PortSnapshot snap = GetSnapshot();
                 string alias = GetPortAlias();
+                string lanePart = snap.OnCompanionPort ? ("，活动通道 " + snap.ActiveLaneText) : string.Empty;
+                string pairPart = snap.CompanionPortNumber > 0 ? ("，物理配对 " + snap.CompanionText) : string.Empty;
                 string detail;
                 if (!snap.IsConfigured)
                 {
@@ -292,8 +308,9 @@ namespace LeftUsbGuard
                     string diskPart = snap.DiskNumbers.Count > 0
                         ? ("，磁盘 Harddisk" + string.Join(",", snap.DiskNumbers.ToArray()))
                         : string.Empty;
-                    detail = string.Format("手动自检完成：[{0}] 当前接入 [{1}] ({2})，类型 {3}，速率 {4}，状态 {5}{6}",
-                        alias, snap.DeviceName, snap.VidPid, snap.RoleTag, snap.SpeedText, snap.ConnectionStatusText, diskPart);
+                    detail = string.Format("手动自检完成：[{0}] 当前接入 [{1}] ({2})，类型 {3}，速率 {4}，状态 {5}{6}{7}{8}",
+                        alias, snap.DeviceName, snap.VidPid, snap.RoleTag, snap.SpeedText, snap.ConnectionStatusText,
+                        diskPart, lanePart, pairPart);
                 }
                 else if (snap.IsConnectionError)
                 {
@@ -301,8 +318,8 @@ namespace LeftUsbGuard
                 }
                 else
                 {
-                    detail = string.Format("手动自检完成：[{0}] 当前空闲，Hub 探针状态：{1}",
-                        alias, snap.HubAccessible ? ("硬件可读 (" + snap.PortCapabilityText + ")") : snap.HubError);
+                    detail = string.Format("手动自检完成：[{0}] 当前空闲，Hub 探针状态：{1}{2}",
+                        alias, snap.HubAccessible ? ("硬件可读 (" + snap.PortCapabilityText + ")") : snap.HubError, pairPart);
                 }
                 RecordEvent(EventSeverity.Info, "自检", snap.DeviceName, detail, 1, false);
             });
@@ -312,7 +329,6 @@ namespace LeftUsbGuard
         {
             lock (_sync)
             {
-                _healthClearedAt = DateTime.Now;
                 _currentHealth = HealthLevel.Healthy;
                 _lastConnectionErrorStatus = 0;
                 _reportedEnumHang = false;
@@ -327,9 +343,9 @@ namespace LeftUsbGuard
             {
                 _sessionDropCount = 0;
                 _sessionDiskErrorCount = 0;
-                _healthClearedAt = DateTime.Now;
                 _currentHealth = HealthLevel.Healthy;
                 _lastConnectionErrorStatus = 0;
+                _resetEpisodeReported = false;
             }
             RaiseStateChanged();
         }
@@ -448,24 +464,94 @@ namespace LeftUsbGuard
                 {
                     string provider = rec.ProviderName ?? string.Empty;
                     int id = rec.Id;
-                    string msg = string.Empty;
-                    try { msg = rec.FormatDescription() ?? string.Empty; } catch { }
-
                     if (provider.Equals("disk", StringComparison.OrdinalIgnoreCase))
-                        HandleDiskSystemEvent(id, msg);
+                    {
+                        // Event 51/11 messages usually contain the device path, but 153/157/158 messages
+                        // may only say "Disk N". The path is always available in the first event property,
+                        // so try that first and avoid formatting the full description when it succeeds.
+                        var propertyStrings = new List<string>();
+                        try
+                        {
+                            if (rec.Properties != null)
+                            {
+                                int examined = 0;
+                                foreach (EventProperty property in rec.Properties)
+                                {
+                                    if (++examined > 16) break;
+                                    if (property != null && property.Value is string)
+                                        propertyStrings.Add((string)property.Value);
+                                }
+                            }
+                        }
+                        catch { }
+
+                        int diskIndex = ExtractDiskIndex(propertyStrings, null);
+                        if (diskIndex < 0)
+                        {
+                            string diskMessage = string.Empty;
+                            try { diskMessage = rec.FormatDescription() ?? string.Empty; } catch { }
+                            diskIndex = ExtractDiskIndex(null, diskMessage);
+                        }
+                        HandleDiskSystemEvent(id, diskIndex);
+                    }
                     else
+                    {
+                        string msg = string.Empty;
+                        try { msg = rec.FormatDescription() ?? string.Empty; } catch { }
                         HandleUsbSystemEvent(provider, id, msg);
+                    }
                 }
             }
             catch { }
         }
 
-        private void HandleDiskSystemEvent(int eventId, string message)
+        internal static int ExtractDiskIndex(IEnumerable<string> propertyValues, string message)
         {
-            int diskIndex = -1;
-            Match m = HarddiskRegex.Match(message);
+            if (propertyValues != null)
+            {
+                int examined = 0;
+                foreach (string value in propertyValues)
+                {
+                    if (++examined > 16) break;
+                    if (string.IsNullOrWhiteSpace(value)) continue;
+                    int index = TryParseDiskIndexFromPath(value);
+                    if (index >= 0) return index;
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(message))
+            {
+                int index = TryParseDiskIndexFromPath(message);
+                if (index >= 0) return index;
+
+                Match m = DiskTextRegex.Match(message);
+                if (m.Success)
+                {
+                    string value = m.Groups[1].Success ? m.Groups[1].Value : m.Groups[2].Value;
+                    int parsed;
+                    if (int.TryParse(value, out parsed)) return parsed;
+                }
+            }
+
+            return -1;
+        }
+
+        private static int TryParseDiskIndexFromPath(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return -1;
+            Match m = HarddiskRegex.Match(text);
+            if (!m.Success) m = HarddiskLooseRegex.Match(text);
             if (m.Success)
-                int.TryParse(m.Groups[1].Value, out diskIndex);
+            {
+                int parsed;
+                if (int.TryParse(m.Groups[1].Value, out parsed)) return parsed;
+            }
+            return -1;
+        }
+
+        private void HandleDiskSystemEvent(int eventId, int diskIndex)
+        {
+            if (diskIndex < 0) return;
 
             bool belongsToTarget = false;
             string devName = "目标口存储设备";
@@ -513,18 +599,22 @@ namespace LeftUsbGuard
 
             // Flush immediately for severe controller errors (11) or surprise removal (157)
             if (eventId == 11 || eventId == 157)
-                FlushDiskErrorBurst();
+                FlushDiskErrorBurst(true);
         }
 
-        private void FlushDiskErrorBurst()
+        private void FlushDiskErrorBurst(bool force = false)
         {
             if (_disposed) return;
 
-            int c51, c11, c153, c157, cOther, sessionTotal, critThreshold;
-            string target, devName, alias;
+            int c51 = 0, c11 = 0, c153 = 0, c157 = 0, cOther = 0;
+            int sessionTotal = 0, critThreshold = 5;
+            string target = string.Empty, devName = string.Empty, alias = string.Empty;
+            DateTime now = DateTime.Now;
 
             lock (_sync)
             {
+                if (_disposed) return;
+
                 c51 = _pendingDisk51Count;
                 c11 = _pendingDisk11Count;
                 c153 = _pendingDisk153Count;
@@ -536,11 +626,22 @@ namespace LeftUsbGuard
                 critThreshold = _config.DiskErrorCriticalThreshold;
                 alias = _config.TargetPort != null ? _config.TargetPort.EffectiveAlias : "目标口";
 
+                int pendingTotal = c51 + c11 + c153 + c157 + cOther;
+                if (pendingTotal == 0) return;
+
+                // A sustained I/O-error flood can otherwise emit a near-identical event every 2 seconds.
+                // Severe events (11/157) and the first batch still flush immediately; the rest coalesce to 10s.
+                bool forceNow = force || c11 > 0 || c157 > 0;
+                bool flood = pendingTotal >= critThreshold;
+                if (!forceNow && flood && (now - _lastDiskFlushAt).TotalSeconds < 10.0)
+                    return;
+
                 _pendingDisk51Count = 0;
                 _pendingDisk11Count = 0;
                 _pendingDisk153Count = 0;
                 _pendingDisk157Count = 0;
                 _pendingDiskOtherCount = 0;
+                _lastDiskFlushAt = now;
             }
 
             int total = c51 + c11 + c153 + c157 + cOther;
@@ -640,12 +741,22 @@ namespace LeftUsbGuard
             return false;
         }
 
-        private void ProbePort(bool queryDiskMap, string triggerSource)
+        private void ProbePort(bool queryDiskMap, string triggerSource, bool skipIfBusy = false)
         {
             if (_disposed) return;
 
             // Strict serialization prevents out-of-order snapshot interleaving across concurrent PnP/Timer threads
-            lock (_probeLock)
+            // Heartbeat ticks use a non-blocking lock so a slow probe can never pile up queued timer threads.
+            bool lockTaken;
+            if (skipIfBusy) lockTaken = Monitor.TryEnter(_probeLock);
+            else
+            {
+                Monitor.Enter(_probeLock);
+                lockTaken = true;
+            }
+            if (!lockTaken) return;
+
+            try
             {
                 if (_disposed) return;
 
@@ -746,6 +857,7 @@ namespace LeftUsbGuard
                         if (!_reportedResetting && !inPowerGrace)
                         {
                             _reportedResetting = true;
+                            _resetEpisodeReported = true;
                             _sessionDropCount++;
                             changed = true;
                             pendingEvents.Add(new PendingEvent
@@ -769,6 +881,16 @@ namespace LeftUsbGuard
                     // C) Hard connection error (status 2..8: FailedEnumeration / Overcurrent / NotEnoughPower / GeneralFailure)
                     if (next.IsConnectionError)
                     {
+                        if (prev.IsConnected)
+                        {
+                            // A connected device that drops straight into a hardware error status is also a
+                            // disconnect for correlation purposes; the following reconnect can then be flapping.
+                            RememberDisconnect(prev, now, inPowerGrace);
+                            _reportedDowngradeForCurrent = false;
+                            _lastProblemSignature = string.Empty;
+                        }
+                        _resetEpisodeReported = false;
+
                         if (next.ConnectionStatus != _lastConnectionErrorStatus)
                         {
                             _lastConnectionErrorStatus = next.ConnectionStatus;
@@ -797,6 +919,7 @@ namespace LeftUsbGuard
                     {
                         changed = true;
                         _connectedSince = now;
+                        _resetEpisodeReported = false;
                         _reportedDowngradeForCurrent = false;
                         _lastProblemSignature = string.Empty;
 
@@ -832,8 +955,9 @@ namespace LeftUsbGuard
                         }
                         else if (sameDeviceReconnect && gapSeconds.HasValue)
                         {
-                            bool isCriticalDrop = gapSeconds.Value <= _config.CriticalDropGapSeconds ||
-                                                  next.IsHidOrMouse || prevWasHid;
+                            // Severity follows the configured critical gap for every device class. A mouse/HID
+                            // re-plug after a few seconds is usually a deliberate unplug, not a critical micro-drop.
+                            bool isCriticalDrop = gapSeconds.Value <= _config.CriticalDropGapSeconds;
                             _sessionDropCount++;
 
                             string prefix = (next.IsHidOrMouse || prevWasHid)
@@ -887,17 +1011,8 @@ namespace LeftUsbGuard
                     else if (prev.IsConnected && !next.IsConnected)
                     {
                         changed = true;
-                        _lastDisconnectedVidPid = prev.VidPid;
-                        _lastDisconnectedName = prev.DeviceName;
-                        _lastDisconnectedAt = now;
-                        _lastDisconnectedWasHid = prev.IsHidOrMouse;
-                        _connectedSince = null;
-
-                        if (!inPowerGrace)
-                        {
-                            _recentDisconnectTimes.Add(now);
-                            _recentDisconnectTimes.RemoveAll(t => (now - t).TotalSeconds > _config.FlapWindowSeconds);
-                        }
+                        RememberDisconnect(prev, now, inPowerGrace);
+                        _resetEpisodeReported = false;
 
                         _current = next;
                         pendingEvents.Add(new PendingEvent
@@ -913,6 +1028,40 @@ namespace LeftUsbGuard
                     // F) Device stayed connected -> Check silent bus reset, speed downgrade, PnP ProblemCode, metadata updates
                     else if (prev.IsConnected && next.IsConnected)
                     {
+                        // The DeviceEnumerating branch keeps the previous connected snapshot on purpose. If a
+                        // different device finishes enumerating inside that window (fast swap), close the old
+                        // identity and announce the new one instead of letting it silently replace prev.
+                        if (prev.VidPid != next.VidPid)
+                        {
+                            changed = true;
+                            _connectedSince = now;
+                            _resetEpisodeReported = false;
+                            _reportedDowngradeForCurrent = false;
+                            _lastProblemSignature = string.Empty;
+                            _current = next;
+                            pendingEvents.Add(new PendingEvent
+                            {
+                                Severity = EventSeverity.Info,
+                                Category = "设备断开",
+                                DeviceName = prev.DeviceName,
+                                Message = string.Format("设备 [{0}] ({1}) 已从 [{2}] 断开（快速更换设备）", prev.DeviceName, prev.VidPid, alias),
+                                Count = 1,
+                                CanAlert = false
+                            });
+                            pendingEvents.Add(new PendingEvent
+                            {
+                                Severity = EventSeverity.Info,
+                                Category = "设备接入",
+                                DeviceName = next.DeviceName,
+                                Message = string.Format("[{0}] 接入 [{1}] ({2})，类型：{3}，速率：{4}，Addr={5}",
+                                    alias, next.DeviceName, next.VidPid, next.RoleTag, next.SpeedText, next.DeviceAddress),
+                                Count = 1,
+                                CanAlert = false
+                            });
+                            CheckConnectedAnomalies(next, alias, inPowerGrace, pendingEvents);
+                            goto DoneStateMachine;
+                        }
+
                         if (prev.VidPid != next.VidPid ||
                             prev.DeviceAddress != next.DeviceAddress ||
                             prev.Speed != next.Speed ||
@@ -923,17 +1072,53 @@ namespace LeftUsbGuard
                             prev.DiskNumbers.Count != next.DiskNumbers.Count ||
                             prev.DriveLetters.Count != next.DriveLetters.Count ||
                             prev.ProblemCode != next.ProblemCode ||
-                            prev.ChildProblems.Count != next.ChildProblems.Count)
+                            prev.ChildProblems.Count != next.ChildProblems.Count ||
+                            prev.ActivePortNumber != next.ActivePortNumber ||
+                            prev.OnCompanionPort != next.OnCompanionPort ||
+                            prev.ActiveLaneSupportsUsb3 != next.ActiveLaneSupportsUsb3 ||
+                            prev.PortSupportsUsb3 != next.PortSupportsUsb3 ||
+                            prev.PortSupportsUsb2 != next.PortSupportsUsb2 ||
+                            prev.IsTypeC != next.IsTypeC ||
+                            prev.CompanionPortNumber != next.CompanionPortNumber ||
+                            prev.CompanionHubName != next.CompanionHubName)
                         {
                             changed = true;
                         }
 
+                        bool resetAlreadyCounted = _resetEpisodeReported;
+                        _resetEpisodeReported = false;
+                        bool laneSwitch = !inPowerGrace &&
+                                          (prev.ActivePortNumber != next.ActivePortNumber ||
+                                           prev.OnCompanionPort != next.OnCompanionPort) &&
+                                          prev.ActivePortNumber > 0 && next.ActivePortNumber > 0;
+
                         bool silentReset = !inPowerGrace &&
-                                           prev.VidPid == next.VidPid &&
+                                           !resetAlreadyCounted &&
+                                           !laneSwitch &&
                                            prev.DeviceAddress != 0 && next.DeviceAddress != 0 &&
                                            prev.DeviceAddress != next.DeviceAddress;
 
                         _current = next;
+
+                        if (laneSwitch)
+                        {
+                            // A reset can make a device renegotiate onto its companion lane. That is still the
+                            // same interruption already reported by the DeviceReset branch, so do not double-count it.
+                            if (!resetAlreadyCounted) _sessionDropCount++;
+                            string previousLane = prev.ActiveLaneSupportsUsb3 ? "USB 3.x" : "USB 2.0";
+                            string currentLane = next.ActiveLaneSupportsUsb3 ? "USB 3.x" : "USB 2.0";
+                            pendingEvents.Add(new PendingEvent
+                            {
+                                Severity = EventSeverity.Warning,
+                                Category = "通道切换",
+                                DeviceName = next.DeviceName,
+                                Message = string.Format("[{0}] 设备在物理接口的配对通道间切换：Port #{1} ({2}) → Port #{3} ({4})，当前速率 {5}，常见于 USB 2.0/3.x 重新协商。",
+                                    alias, prev.ActivePortNumber, previousLane, next.ActivePortNumber, currentLane, next.SpeedText),
+                                Count = 1,
+                                CanAlert = true,
+                                AlertKey = "lane_switch"
+                            });
+                        }
 
                         if (silentReset)
                         {
@@ -962,6 +1147,7 @@ namespace LeftUsbGuard
                         {
                             changed = true;
                         }
+                        _resetEpisodeReported = false;
                         _current = next;
                     }
 
@@ -979,6 +1165,25 @@ namespace LeftUsbGuard
                 {
                     RaiseStateChanged();
                 }
+            }
+            finally
+            {
+                Monitor.Exit(_probeLock);
+            }
+        }
+
+        private void RememberDisconnect(PortSnapshot prev, DateTime now, bool inPowerGrace)
+        {
+            _lastDisconnectedVidPid = prev.VidPid;
+            _lastDisconnectedName = prev.DeviceName;
+            _lastDisconnectedAt = now;
+            _lastDisconnectedWasHid = prev.IsHidOrMouse;
+            _connectedSince = null;
+
+            if (!inPowerGrace)
+            {
+                _recentDisconnectTimes.Add(now);
+                _recentDisconnectTimes.RemoveAll(t => (now - t).TotalSeconds > _config.FlapWindowSeconds);
             }
         }
 
@@ -1059,7 +1264,7 @@ namespace LeftUsbGuard
             string alias = GetPortAlias();
             var ev = new MonitorEvent
             {
-                Timestamp = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"),
+                Timestamp = MonitorEvent.FormatTimestamp(DateTime.Now),
                 Severity = (int)severity,
                 Category = category,
                 DeviceName = string.IsNullOrEmpty(deviceName) ? "-" : deviceName,

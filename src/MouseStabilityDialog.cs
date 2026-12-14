@@ -56,6 +56,7 @@ namespace LeftUsbGuard
         private readonly Queue<double> _recentTimestampsMs = new Queue<double>();
         private readonly List<double> _gapHistoryMs = new List<double>();
         private readonly Queue<double> _graphSamplesMs = new Queue<double>();
+        private IntPtr _lockedDevice = IntPtr.Zero;
 
         private double _maxGapMs = 0;
         private double _sumGapMs = 0;
@@ -86,6 +87,7 @@ namespace LeftUsbGuard
                 Padding = new Padding(16),
                 BackColor = Theme.BgApp
             };
+            root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
             root.RowStyles.Add(new RowStyle(SizeType.AutoSize));      // Hint & anti-cheat note
             root.RowStyles.Add(new RowStyle(SizeType.AutoSize));      // Live metrics card
             root.RowStyles.Add(new RowStyle(SizeType.Percent, 100f)); // Oscilloscope canvas
@@ -97,7 +99,7 @@ namespace LeftUsbGuard
                 Dock = DockStyle.Fill,
                 AutoSize = true,
                 ForeColor = Theme.FgMuted,
-                Text = "请在下方示波区持续匀速画圈移动鼠标 5~10 秒（仅前台 Raw Input 采样、不注册全局钩子、支持最高 8000Hz，对腾讯 ACE / EAC / Vanguard 等反作弊 100% 友好）：",
+                Text = "请在下方示波区持续匀速画圈移动鼠标 5~10 秒（仅前台 Raw Input 采样、自动锁定首个移动设备、不注册全局钩子、支持最高 8000Hz，对腾讯 ACE / EAC / Vanguard 等反作弊 100% 友好；点「清零重测」可重新选择设备）：",
                 Margin = new Padding(0, 0, 0, 10)
             };
             root.Controls.Add(lblHint, 0, 0);
@@ -113,6 +115,7 @@ namespace LeftUsbGuard
                 Padding = new Padding(14, 10, 14, 10),
                 Margin = new Padding(0, 0, 0, 10)
             };
+            metricsCard.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
 
             _lblRate = new Label
             {
@@ -197,6 +200,8 @@ namespace LeftUsbGuard
             _uiTimer = new Timer { Interval = 100 };
             _uiTimer.Tick += (s, e) => UpdateUi();
             _uiTimer.Start();
+
+            Theme.ApplyHighDpiScale(this);
         }
 
         protected override void OnHandleCreated(EventArgs e)
@@ -263,6 +268,13 @@ namespace LeftUsbGuard
                     int lLastX = Marshal.ReadInt32(buf, (int)hdrSize + 12);
                     int lLastY = Marshal.ReadInt32(buf, (int)hdrSize + 16);
                     if (lLastX == 0 && lLastY == 0) return;
+
+                    // Keep touchpad and other mice from mixing into the same sample stream.
+                    if (hdr.hDevice != IntPtr.Zero)
+                    {
+                        if (_lockedDevice == IntPtr.Zero) _lockedDevice = hdr.hDevice;
+                        else if (_lockedDevice != hdr.hDevice) return;
+                    }
 
                     long nowTicks = Stopwatch.GetTimestamp();
                     double nowMs = nowTicks * _ticksToMs;
@@ -368,6 +380,7 @@ namespace LeftUsbGuard
             _stallOver60Ms = 0;
             _totalPackets = 0;
             _peakHz = 0;
+            _lockedDevice = IntPtr.Zero;
             UpdateUi();
         }
 
@@ -408,6 +421,11 @@ namespace LeftUsbGuard
                 int padRight = 12;
                 int padTop = 18;
                 int padBottom = 22;
+                float scale = Math.Max(1f, g.DpiX / 96f);
+                padLeft = (int)Math.Round(padLeft * scale);
+                padRight = (int)Math.Round(padRight * scale);
+                padTop = (int)Math.Round(padTop * scale);
+                padBottom = (int)Math.Round(padBottom * scale);
                 int w = rect.Width - padLeft - padRight;
                 int h = rect.Height - padTop - padBottom;
                 if (w <= 20 || h <= 20) return;
@@ -432,10 +450,10 @@ namespace LeftUsbGuard
                         float y = padTop + h - (float)((val / maxScale) * h);
                         Pen p = val >= 60 ? critPen : (val >= 25 ? warnPen : gridPen);
                         g.DrawLine(p, padLeft, y, padLeft + w, y);
-                        g.DrawString(val.ToString("0") + "ms", Theme.FontSmall, textBrush, 4, y - 7);
+                        g.DrawString(val.ToString("0") + "ms", Theme.FontSmall, textBrush, 4 * scale, y - 7 * scale);
                     }
-                    g.DrawString("0ms", Theme.FontSmall, textBrush, 10, padTop + h - 8);
-                    g.DrawString("实时帧间隔示波图（在此区域内画圈移动鼠标）", Theme.FontSmall, textBrush, padLeft + 4, 3);
+                    g.DrawString("0ms", Theme.FontSmall, textBrush, 10 * scale, padTop + h - 8 * scale);
+                    g.DrawString("实时帧间隔示波图（在此区域内画圈移动鼠标）", Theme.FontSmall, textBrush, padLeft + 4 * scale, 3 * scale);
                 }
 
                 if (_samples.Length == 0)

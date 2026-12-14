@@ -13,6 +13,6 @@ using System.Runtime.InteropServices;
 [assembly: ComVisible(false)]
 [assembly: Guid("9c4a6b31-2f18-4f27-9d4e-7a5c8b6e1024")]
 
-[assembly: AssemblyVersion("2.0.0.0")]
-[assembly: AssemblyFileVersion("2.0.0.0")]
-[assembly: AssemblyInformationalVersion("2.0.0")]
+[assembly: AssemblyVersion(LeftUsbGuard.AppInfo.Version + ".0")]
+[assembly: AssemblyFileVersion(LeftUsbGuard.AppInfo.Version + ".0")]
+[assembly: AssemblyInformationalVersion(LeftUsbGuard.AppInfo.Version)]

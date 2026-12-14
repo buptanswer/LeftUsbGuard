@@ -11,6 +11,9 @@ namespace LeftUsbGuard
         [DllImport("user32.dll", CharSet = CharSet.Auto)]
         private static extern bool DestroyIcon(IntPtr handle);
 
+        [DllImport("user32.dll")]
+        private static extern uint GetDpiForSystem();
+
         // Cohesive dark slate palette
         public static readonly Color BgApp = Color.FromArgb(15, 18, 25);
         public static readonly Color BgCard = Color.FromArgb(24, 29, 40);
@@ -56,12 +59,69 @@ namespace LeftUsbGuard
             if (form.IsHandleCreated) NativeUsb.EnableDarkTitleBar(form.Handle);
         }
 
+        public static void ApplyHighDpiScale(Form form)
+        {
+            if (form == null) return;
+
+            // .NET Framework WinForms updates AutoScaleDimensions at handle creation but, for these
+            // code-built top-level forms, does not scale the window/control bounds at startup. Scale once
+            // explicitly after all controls exist. Point-based fonts already render at the monitor DPI,
+            // so Scale (unlike increasing font sizes) keeps text crisp without double-scaling it.
+            float scale = 1f;
+            bool haveScale = false;
+            try
+            {
+                uint dpi = GetDpiForSystem();
+                if (dpi >= 96 && dpi <= 960)
+                {
+                    scale = dpi / 96f;
+                    haveScale = true;
+                }
+            }
+            catch { }
+
+            if (!haveScale)
+            {
+                try
+                {
+                    using (Graphics g = Graphics.FromHwnd(IntPtr.Zero))
+                        scale = g.DpiX / 96f;
+                }
+                catch { }
+            }
+
+            if (scale > 1.001f)
+            {
+                form.Scale(new SizeF(scale, scale));
+                ScaleListViewColumns(form, scale);
+            }
+        }
+
+        private static void ScaleListViewColumns(Control root, float scale)
+        {
+            var list = root as ListView;
+            if (list != null && list.Columns.Count > 0)
+            {
+                foreach (ColumnHeader column in list.Columns)
+                {
+                    column.Width = (int)Math.Round(column.Width * scale);
+                }
+            }
+
+            foreach (Control child in root.Controls)
+                ScaleListViewColumns(child, scale);
+        }
+
         public static Button CreateButton(string text, Color backColor, int minWidth = 96, int height = 32)
         {
             var btn = new Button
             {
                 Text = text,
-                AutoSize = true,
+                // Fixed design size avoids AutoSize re-expanding buttons after the form is scaled for DPI.
+                // All call sites pass generous widths for the Chinese captions, and the size is scaled with
+                // the rest of the form by ApplyHighDpiScale.
+                AutoSize = false,
+                Size = new Size(minWidth, height),
                 MinimumSize = new Size(minWidth, height),
                 Padding = new Padding(10, 4, 10, 4),
                 Margin = new Padding(0, 0, 8, 4),

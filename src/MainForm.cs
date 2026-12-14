@@ -15,10 +15,12 @@ namespace LeftUsbGuard
         private const string AutoStartValueName = "LeftUsbGuard";
 
         private readonly UsbMonitorEngine _engine;
-        private readonly bool _startMinimized;
+        private bool _allowVisible;
         private bool _allowExit = false;
         private bool _firstShownDone = false;
         private bool _suppressAutoStartEvent = false;
+        private bool _closeBalloonShown = false;
+        private bool _refreshScheduled = false;
 
         private IntPtr _usbNotifyHandle = IntPtr.Zero;
         private IntPtr _hidNotifyHandle = IntPtr.Zero;
@@ -63,7 +65,7 @@ namespace LeftUsbGuard
         public MainForm(UsbMonitorEngine engine, bool startMinimized)
         {
             _engine = engine;
-            _startMinimized = startMinimized;
+            _allowVisible = !startMinimized;
 
             _iconHealthy = Theme.CreateStatusIcon(Theme.AccentGreen);
             _iconWarning = Theme.CreateStatusIcon(Theme.AccentAmber);
@@ -88,17 +90,24 @@ namespace LeftUsbGuard
             _uiClockTimer.Tick += (s, e) => UpdateStableDurationOnly();
             _uiClockTimer.Start();
 
-            if (_startMinimized)
+            Theme.ApplyHighDpiScale(this);
+        }
+
+        protected override void SetVisibleCore(bool value)
+        {
+            // Keep the form handle alive for WM_DEVICECHANGE and tray notifications while never flashing a
+            // window on --minimized startup. The first ShowAndActivate() flips _allowVisible permanently.
+            if (!_allowVisible)
             {
-                ShowInTaskbar = false;
-                WindowState = FormWindowState.Minimized;
-                Opacity = 0;
+                if (!IsHandleCreated) CreateHandle();
+                value = false;
             }
+            base.SetVisibleCore(value);
         }
 
         private void InitializeUi()
         {
-            Text = "LeftUsbGuard — 物理 USB 端口健康哨兵 v2.0";
+            Text = AppInfo.Name + " — 物理 USB 端口健康哨兵 v" + AppInfo.Version;
             AutoScaleMode = AutoScaleMode.Dpi;
             AutoScaleDimensions = new SizeF(96F, 96F);
             MinimumSize = new Size(840, 600);
@@ -117,6 +126,7 @@ namespace LeftUsbGuard
                 Padding = new Padding(14),
                 BackColor = Theme.BgApp
             };
+            root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
             root.RowStyles.Add(new RowStyle(SizeType.AutoSize));      // Banner
             root.RowStyles.Add(new RowStyle(SizeType.AutoSize));      // 4 Metric cards
             root.RowStyles.Add(new RowStyle(SizeType.Percent, 100f)); // Timeline
@@ -159,6 +169,7 @@ namespace LeftUsbGuard
                 BackColor = Color.Transparent,
                 Padding = new Padding(14, 12, 10, 12)
             };
+            bannerTextStack.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
 
             _lblHealthBadge = new Label
             {
@@ -249,6 +260,7 @@ namespace LeftUsbGuard
                 Padding = new Padding(10),
                 Margin = new Padding(0, 0, 0, 10)
             };
+            timelineContainer.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
             timelineContainer.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             timelineContainer.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
 
@@ -437,6 +449,7 @@ namespace LeftUsbGuard
                 RowCount = 2,
                 BackColor = Color.Transparent
             };
+            inner.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
             var lblTitle = new Label
             {
                 AutoSize = true,
@@ -664,6 +677,7 @@ namespace LeftUsbGuard
                 pad.Controls.Add(box);
                 pad.Controls.Add(footer);
                 dlg.Controls.Add(pad);
+                Theme.ApplyHighDpiScale(dlg);
                 dlg.ShowDialog(this);
             }
         }
@@ -697,8 +711,7 @@ namespace LeftUsbGuard
                 try { BeginInvoke(new Action(ShowAndActivate)); } catch { }
                 return;
             }
-            ShowInTaskbar = true;
-            Opacity = 1;
+            _allowVisible = true;
             Show();
             if (WindowState == FormWindowState.Minimized)
                 WindowState = FormWindowState.Normal;
@@ -711,6 +724,13 @@ namespace LeftUsbGuard
             base.OnHandleCreated(e);
             _usbNotifyHandle = NativeUsb.RegisterUsbNotifications(Handle, NativeUsb.GUID_DEVINTERFACE_USB_DEVICE);
             _hidNotifyHandle = NativeUsb.RegisterUsbNotifications(Handle, NativeUsb.GUID_DEVINTERFACE_HID);
+
+            // The hidden-at-startup form never reaches OnShown, so initialize tray/banner state here.
+            if (_bannerPanel != null && _trayIcon != null)
+            {
+                SyncStaleAutoStartPathIfNeeded();
+                RefreshAllUi();
+            }
         }
 
         protected override void OnHandleDestroyed(EventArgs e)
@@ -737,15 +757,6 @@ namespace LeftUsbGuard
                 AutoFitDetailColumn();
                 RefreshAllUi();
                 RebuildEventList();
-
-                // Detect stale AutoStart registry entry (e.g., exe moved to a new folder) and auto-heal silently if pointed to old path
-                SyncStaleAutoStartPathIfNeeded();
-
-                if (_startMinimized)
-                {
-                    Hide();
-                    Opacity = 1;
-                }
             }
         }
 
@@ -760,17 +771,43 @@ namespace LeftUsbGuard
                     if (val == null) return;
                     string raw = val.ToString();
                     string expected = "\"" + Application.ExecutablePath + "\" --minimized";
-                    if (!string.IsNullOrWhiteSpace(raw) && !string.Equals(raw.Trim(), expected, StringComparison.OrdinalIgnoreCase))
-                    {
-                        // Existing entry points to an outdated location -> refresh checkbox accurately without silently overriding
-                        _suppressAutoStartEvent = true;
-                        _chkAutoStart.Checked = false;
-                        if (_trayAutoStartItem != null) _trayAutoStartItem.Checked = false;
-                        _suppressAutoStartEvent = false;
-                    }
+                    if (string.IsNullOrWhiteSpace(raw) ||
+                        string.Equals(raw.Trim(), expected, StringComparison.OrdinalIgnoreCase))
+                        return;
+
+                    // If the old copy no longer exists, the user clearly still wants autostart after moving the
+                    // exe. Repair the stale entry to the current binary; if the old copy is still present, leave
+                    // it alone and simply reflect that this copy is not the registered startup binary.
+                    string oldExe = ExtractAutoStartExecutable(raw);
+                    if (!string.IsNullOrWhiteSpace(oldExe) && !File.Exists(oldExe))
+                        SetAutoStart(true);
+
+                    bool enabled = IsAutoStartEnabledForCurrentExe();
+                    _suppressAutoStartEvent = true;
+                    _chkAutoStart.Checked = enabled;
+                    if (_trayAutoStartItem != null) _trayAutoStartItem.Checked = enabled;
+                    _suppressAutoStartEvent = false;
                 }
             }
-            catch { }
+            catch
+            {
+                _suppressAutoStartEvent = false;
+            }
+        }
+
+        private static string ExtractAutoStartExecutable(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return string.Empty;
+            string value = raw.Trim();
+            if (value.StartsWith("\"", StringComparison.Ordinal))
+            {
+                int endQuote = value.IndexOf('"', 1);
+                if (endQuote > 1) return value.Substring(1, endQuote - 1);
+            }
+
+            int argumentStart = value.IndexOf(" --", StringComparison.OrdinalIgnoreCase);
+            if (argumentStart > 0) return value.Substring(0, argumentStart).Trim();
+            return value;
         }
 
         protected override void OnFormClosing(FormClosingEventArgs e)
@@ -779,9 +816,9 @@ namespace LeftUsbGuard
             {
                 e.Cancel = true;
                 Hide();
-                ShowInTaskbar = false;
-                if (_engine.Config.NotificationsEnabled)
+                if (!_closeBalloonShown && _engine.Config.NotificationsEnabled)
                 {
+                    _closeBalloonShown = true;
                     _trayIcon.ShowBalloonTip(2500, "LeftUsbGuard 仍在后台守护",
                         "已最小化到右下角托盘继续监测物理 USB 端口，右键托盘图标可完全退出。", ToolTipIcon.Info);
                 }
@@ -820,7 +857,7 @@ namespace LeftUsbGuard
         private void OnEngineStateChanged(object sender, EventArgs e)
         {
             if (IsDisposed || !IsHandleCreated) return;
-            try { BeginInvoke(new Action(RefreshAllUi)); } catch { }
+            try { BeginInvoke(new Action(ScheduleUiRefresh)); } catch { }
         }
 
         private void OnEngineEventRecorded(object sender, MonitorEvent ev)
@@ -832,10 +869,28 @@ namespace LeftUsbGuard
                 {
                     if (MatchesCurrentFilter(ev))
                         InsertEventRowAtTop(ev);
-                    RefreshAllUi();
+                    ScheduleUiRefresh();
                 }));
             }
             catch { }
+        }
+
+        private void ScheduleUiRefresh()
+        {
+            if (IsDisposed || !IsHandleCreated || _refreshScheduled) return;
+            _refreshScheduled = true;
+            try
+            {
+                BeginInvoke(new Action(() =>
+                {
+                    _refreshScheduled = false;
+                    if (!IsDisposed) RefreshAllUi();
+                }));
+            }
+            catch
+            {
+                _refreshScheduled = false;
+            }
         }
 
         private void OnEngineAlertRaised(object sender, AlertEventArgs args)
@@ -876,7 +931,9 @@ namespace LeftUsbGuard
             }
             else
             {
-                _trayPortItem.Text = string.Format("目标：{0} (Port #{1})", alias, snap.PortNumber);
+                _trayPortItem.Text = snap.CompanionPortNumber > 0
+                    ? string.Format("目标：{0} ({1})", alias, snap.CompanionText)
+                    : string.Format("目标：{0} (Port #{1})", alias, snap.PortNumber);
                 switch (health)
                 {
                     case HealthLevel.Critical:
@@ -925,24 +982,32 @@ namespace LeftUsbGuard
                     ? ("  |  磁盘：Harddisk" + string.Join(",", snap.DiskNumbers.ToArray()) +
                        (snap.DriveLetters.Count > 0 ? (" (" + string.Join(" ", snap.DriveLetters.ToArray()) + ")") : ""))
                     : string.Empty;
-                _lblDeviceSpecs.Text = string.Format("VID:PID {0}  |  速率：{1}  |  总线地址 Addr={2}  |  状态：{3}{4}",
-                    snap.VidPid, snap.SpeedText, snap.DeviceAddress, snap.ConnectionStatusText, diskInfo);
+                string laneInfo = snap.OnCompanionPort ? ("  |  活跃通道：" + snap.ActiveLaneText) : string.Empty;
+                _lblDeviceSpecs.Text = string.Format("VID:PID {0}  |  速率：{1}  |  总线地址 Addr={2}  |  状态：{3}{4}{5}",
+                    snap.VidPid, snap.SpeedText, snap.DeviceAddress, snap.ConnectionStatusText, diskInfo, laneInfo);
             }
             else if (snap.IsTransient || snap.IsResetting)
             {
                 _lblDeviceTitle.Text = "当前状态：" + snap.RoleTag;
-                _lblDeviceSpecs.Text = string.Format("状态：{0}  |  等待设备完成总线握手...", snap.ConnectionStatusText);
+                _lblDeviceSpecs.Text = string.Format("状态：{0}  |  等待设备完成总线握手...{1}",
+                    snap.ConnectionStatusText, snap.OnCompanionPort ? ("  |  活跃通道：" + snap.ActiveLaneText) : string.Empty);
             }
             else if (snap.IsConnectionError)
             {
                 _lblDeviceTitle.Text = "当前状态：⚠ 端口硬件连接异常";
-                _lblDeviceSpecs.Text = string.Format("状态：{0}  |  {1}", snap.ConnectionStatusText, snap.HubError);
+                _lblDeviceSpecs.Text = string.Format("状态：{0}  |  {1}{2}",
+                    snap.ConnectionStatusText, snap.HubError,
+                    snap.OnCompanionPort ? ("  |  活跃通道：" + snap.ActiveLaneText) : string.Empty);
             }
             else
             {
                 _lblDeviceTitle.Text = "当前接入：未插入设备（空闲待机监测中）";
-                _lblDeviceSpecs.Text = string.Format("Hub 探针：{0}  |  插入任意鼠标/U盘/读卡器将自动追踪健康度",
-                    snap.HubAccessible ? ("硬件在线 (Port #" + snap.PortNumber + " · " + snap.PortCapabilityText + ")") : ("离线: " + snap.HubError));
+                string portDetail = snap.HubAccessible
+                    ? ("硬件在线 (Port #" + snap.PortNumber + " · " + snap.PortCapabilityText + ")")
+                    : ("离线: " + snap.HubError);
+                string pairInfo = snap.CompanionPortNumber > 0 ? ("  |  " + snap.CompanionText) : string.Empty;
+                _lblDeviceSpecs.Text = string.Format("Hub 探针：{0}{1}  |  插入任意鼠标/U盘/读卡器将自动追踪健康度",
+                    portDetail, pairInfo);
             }
 
             // Tray tooltip (WinForms NotifyIcon limit: 63 chars)

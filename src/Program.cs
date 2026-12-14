@@ -24,16 +24,24 @@ namespace LeftUsbGuard
             string[] safeArgs = args ?? new string[0];
 
             // CLI modes (work seamlessly in PowerShell/CMD/CI without launching GUI)
+            if (HasFlag(safeArgs, "--version", "-v"))
+            {
+                EnsureConsole();
+                Console.WriteLine(AppInfo.DisplayVersion);
+                return 0;
+            }
+
             if (HasFlag(safeArgs, "--help", "-h", "/?"))
             {
                 EnsureConsole();
-                Console.WriteLine("LeftUsbGuard v2.0.0 - Physical USB Port Health Sentinel");
+                Console.WriteLine(AppInfo.DisplayVersion + " - Physical USB Port Health Sentinel");
                 Console.WriteLine("Usage:");
                 Console.WriteLine("  LeftUsbGuard.exe                  Launch dashboard GUI");
                 Console.WriteLine("  LeftUsbGuard.exe --minimized (-m) Launch silently in system tray");
                 Console.WriteLine("  LeftUsbGuard.exe --probe          Probe configured target USB port and write last_probe.txt");
                 Console.WriteLine("  LeftUsbGuard.exe --list-ports     Enumerate all USB hubs and physical ports on this PC");
                 Console.WriteLine("  LeftUsbGuard.exe --selftest       Run automated hardware & storage self-diagnostics");
+                Console.WriteLine("  LeftUsbGuard.exe --version (-v)   Print version information");
                 return 0;
             }
 
@@ -136,10 +144,22 @@ namespace LeftUsbGuard
             try
             {
                 if (!Console.IsOutputRedirected)
-                {
                     AttachConsole(ATTACH_PARENT_PROCESS);
-                    Console.OutputEncoding = Encoding.UTF8;
-                }
+            }
+            catch { }
+
+            try
+            {
+                // Windows PowerShell 7, CI pipes and most modern terminals expect UTF-8 from native tools.
+                Console.OutputEncoding = new UTF8Encoding(false);
+            }
+            catch { }
+
+            try
+            {
+                // Console.OutputEncoding only changes the console code page on .NET Framework; an already
+                // redirected Console.Out can keep the legacy OEM encoding, so replace the writer explicitly.
+                Console.SetOut(new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false)) { AutoFlush = true });
             }
             catch { }
         }
@@ -167,13 +187,13 @@ namespace LeftUsbGuard
 
                 foreach (UsbPortSummary p in hub.Ports)
                 {
-                    Console.WriteLine("    Port #{0,-2} [{1,-7}] {2,-14} | {3,-9} | {4} ({5})",
-                        p.PortNumber,
-                        p.PortSupportsUsb3 ? "USB 3.x" : "USB 2.0",
-                        p.SpeedShortText,
-                        p.VidPid,
-                        p.DeviceName,
-                        p.RoleTag);
+                    string lane = p.LaneSupportsUsb3 ? "USB 3.x" : (p.LaneSupportsUsb2 ? "USB 2.0" : "USB ?");
+                    string connector = (p.PortSupportsUsb3 ? "USB 3.x" : "USB 2.0") + (p.IsTypeC ? " Type-C" : string.Empty);
+                    string pair = p.CompanionPortNumber > 0
+                        ? "  ⇄ " + (string.IsNullOrEmpty(p.CompanionHubDisplayName) ? string.Empty : p.CompanionHubDisplayName + " ") + "Port #" + p.CompanionPortNumber
+                        : string.Empty;
+                    Console.WriteLine("    Port #{0,-2} 通道 {1,-7} 接口 {2,-15} | {3,-16} | {4,-9} | {5} ({6}){7}",
+                        p.PortNumber, lane, connector, p.SpeedShortText, p.VidPid, p.DeviceName, p.RoleTag, pair);
                 }
                 Console.WriteLine();
             }
@@ -189,13 +209,14 @@ namespace LeftUsbGuard
 
             PortSnapshot snap = NativeUsb.CapturePortSnapshot(target, true);
             string summary = string.Format(
-                "Alias={0}\r\nLocation={1}\r\nRootHub={2}\r\nHubAccessible={3} HubError={4}\r\nPort={5} Capability={6} Status={7} ({8})\r\nDevice={9} VID:PID={10} Role={11}\r\nSpeed={12} Spec={13} Addr={14} Problem={15}\r\nDisks={16} Drives={17}\r\n",
+                "Alias={0}\r\nLocation={1}\r\nRootHub={2}\r\nHubAccessible={3} HubError={4}\r\nPort={5} Capability={6} Status={7} ({8})\r\nActiveLane={18} Companion={19}\r\nDevice={9} VID:PID={10} Role={11}\r\nSpeed={12} Spec={13} Addr={14} Problem={15}\r\nDisks={16} Drives={17}\r\n",
                 snap.TargetAlias, snap.PortLocationPath, snap.RootHubPath,
                 snap.HubAccessible, snap.HubError,
                 snap.PortNumber, snap.PortCapabilityText, snap.ConnectionStatus, snap.ConnectionStatusText,
                 snap.DeviceName, snap.VidPid, snap.RoleTag,
                 snap.SpeedText, snap.UsbSpecText, snap.DeviceAddress, snap.ProblemCode,
-                string.Join(",", snap.DiskNumbers.ToArray()), string.Join(",", snap.DriveLetters.ToArray()));
+                string.Join(",", snap.DiskNumbers.ToArray()), string.Join(",", snap.DriveLetters.ToArray()),
+                snap.ActiveLaneText, snap.CompanionText);
 
             File.WriteAllText(Path.Combine(AppStorage.DataDir, "last_probe.txt"), summary, Encoding.UTF8);
             Console.Write(summary);
@@ -205,7 +226,30 @@ namespace LeftUsbGuard
         private static int RunSelfTest()
         {
             int failures = 0;
-            Console.WriteLine("=== LeftUsbGuard v2.0.0 Self-Test ===");
+            Console.WriteLine("=== " + AppInfo.DisplayVersion + " Self-Test ===");
+
+            // 0. Shared version metadata must agree with the compiled assembly version.
+            try
+            {
+                Version assemblyVersion = typeof(Program).Assembly.GetName().Version;
+                string expectedVersion = AppInfo.Version + ".0";
+                if (assemblyVersion != null &&
+                    string.Equals(assemblyVersion.ToString(), expectedVersion, StringComparison.Ordinal))
+                {
+                    Console.WriteLine("[PASS] Version metadata ({0}).", AppInfo.DisplayVersion);
+                }
+                else
+                {
+                    Console.WriteLine("[FAIL] Assembly version ({0}) does not match AppInfo ({1}).",
+                        assemblyVersion, expectedVersion);
+                    failures++;
+                }
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine("[FAIL] Version metadata test: " + ex.Message);
+                failures++;
+            }
 
             // 1. Config serialization & defaults normalization
             try
@@ -269,19 +313,111 @@ namespace LeftUsbGuard
             {
                 TargetPortConfig defTarget = NativeUsb.TryAutoDetectDefaultTarget();
                 PortSnapshot snap = NativeUsb.CapturePortSnapshot(defTarget, true);
-                string report = AppStorage.BuildDiagnosticReport(defTarget, snap, HealthLevel.Healthy, 0, 0, 0, 0, new List<MonitorEvent>());
-                if (report.Contains("LeftUsbGuard"))
+                var sampleEvents = new List<MonitorEvent>
+                {
+                    new MonitorEvent
+                    {
+                        Timestamp = MonitorEvent.FormatTimestamp(DateTime.Now),
+                        Severity = (int)EventSeverity.Warning,
+                        Category = "SELFTEST磁盘事件",
+                        DeviceName = "SelfTest",
+                        Message = "synthetic event",
+                        Count = 2
+                    },
+                    new MonitorEvent
+                    {
+                        Timestamp = MonitorEvent.FormatTimestamp(DateTime.Now.AddDays(-10)),
+                        Severity = (int)EventSeverity.Critical,
+                        Category = "SELFTEST过期事件",
+                        DeviceName = "SelfTest",
+                        Message = "expired synthetic event",
+                        Count = 1
+                    }
+                };
+                string report = AppStorage.BuildDiagnosticReport(defTarget, snap, HealthLevel.Healthy, 0, 0, 1, 2, sampleEvents);
+                int categoryStart = report.IndexOf("近 7 天异常类型分布", StringComparison.Ordinal);
+                int categoryEnd = categoryStart >= 0 ? report.IndexOf("## 4.", categoryStart, StringComparison.Ordinal) : -1;
+                string categorySection = (categoryStart >= 0 && categoryEnd > categoryStart)
+                    ? report.Substring(categoryStart, categoryEnd - categoryStart)
+                    : string.Empty;
+                if (report.Contains(AppInfo.DisplayVersion) &&
+                    report.Contains("近 7 天异常类型分布") &&
+                    categorySection.Contains("SELFTEST磁盘事件") &&
+                    !categorySection.Contains("SELFTEST过期事件"))
                     Console.WriteLine("[PASS] Port snapshot & Markdown diagnostic report builder (AutoTarget={0}, HubAccessible={1}).",
                         defTarget != null ? defTarget.EffectiveAlias : "none", snap.HubAccessible);
                 else
                 {
-                    Console.WriteLine("[FAIL] Diagnostic report missing header.");
+                    Console.WriteLine("[FAIL] Diagnostic report missing version/category structure or failed cutoff.");
                     failures++;
                 }
             }
             catch (Exception ex)
             {
                 Console.WriteLine("[FAIL] Snapshot/report test threw: " + ex.Message);
+                failures++;
+            }
+
+            // 6. Culture-independent timestamp round-trip
+            try
+            {
+                DateTime stamp = new DateTime(2026, 12, 14, 4, 5, 6);
+                string formatted = MonitorEvent.FormatTimestamp(stamp);
+                var stamped = new MonitorEvent { Timestamp = formatted };
+                if (formatted == "2026-12-14 04:05:06" && stamped.ParsedTime == stamp)
+                    Console.WriteLine("[PASS] Timestamp formatting/parsing is culture-independent.");
+                else
+                {
+                    Console.WriteLine("[FAIL] Timestamp round-trip mismatch: '{0}' -> {1}.", formatted, stamped.ParsedTime);
+                    failures++;
+                }
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine("[FAIL] Timestamp test threw: " + ex.Message);
+                failures++;
+            }
+
+            // 7. Disk event extraction must work from event properties (153/157/158) and fallback text.
+            try
+            {
+                int fromProperty = UsbMonitorEngine.ExtractDiskIndex(new[] { @"\Device\Harddisk3\DR57" }, null);
+                int fromMessage = UsbMonitorEngine.ExtractDiskIndex(null, "The driver detected a controller error on \\Device\\Harddisk2\\DR51.");
+                int fromDiskText = UsbMonitorEngine.ExtractDiskIndex(null, "Disk 4 has the same disk identifiers as one or more disks.");
+                int fromChinese = UsbMonitorEngine.ExtractDiskIndex(null, "磁盘 5 存在异常。");
+                if (fromProperty == 3 && fromMessage == 2 && fromDiskText == 4 && fromChinese == 5)
+                    Console.WriteLine("[PASS] Disk event index extraction (properties, path text, 'Disk N', Chinese).");
+                else
+                {
+                    Console.WriteLine("[FAIL] Disk event extraction mismatch: {0}, {1}, {2}, {3}.",
+                        fromProperty, fromMessage, fromDiskText, fromChinese);
+                    failures++;
+                }
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine("[FAIL] Disk event extraction test threw: " + ex.Message);
+                failures++;
+            }
+
+            // 8. Companion topology detection on this machine (informational; zero pairs is valid on old hardware).
+            try
+            {
+                List<UsbHubSummary> hubs = NativeUsb.EnumerateAllUsbPorts();
+                int paired = hubs.Sum(h => h.Ports.Count(p => p.CompanionPortNumber > 0));
+                int typeC = hubs.Sum(h => h.Ports.Count(p => p.IsTypeC));
+                string normalized = NativeUsb.NormalizeSymLink(@"\\?\usb#root_hub30#5&7ED1145&0&0#{f18a0e88-c30c-11d0-8815-00a0c906bed8}");
+                if (normalized == "usb#root_hub30#5&7ed1145&0&0#{f18a0e88-c30c-11d0-8815-00a0c906bed8}")
+                    Console.WriteLine("[PASS] Companion topology: {0} paired logical port(s), {1} Type-C port(s).", paired, typeC);
+                else
+                {
+                    Console.WriteLine("[FAIL] Symlink normalization mismatch: {0}", normalized);
+                    failures++;
+                }
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine("[FAIL] Companion topology test threw: " + ex.Message);
                 failures++;
             }
 

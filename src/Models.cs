@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Runtime.Serialization;
 using System.Runtime.Serialization.Json;
@@ -7,6 +8,13 @@ using System.Text;
 
 namespace LeftUsbGuard
 {
+    public static class AppInfo
+    {
+        public const string Name = "LeftUsbGuard";
+        public const string Version = "2.1.0";
+        public const string DisplayVersion = Name + " v" + Version;
+    }
+
     public enum HealthLevel
     {
         Healthy = 0,
@@ -204,6 +212,8 @@ namespace LeftUsbGuard
     [DataContract]
     public class MonitorEvent
     {
+        public const string TimestampFormat = "yyyy-MM-dd HH:mm:ss";
+
         [DataMember] public string Timestamp;
         [DataMember] public int Severity; // 0=Info, 1=Warning, 2=Critical
         [DataMember] public string Category;
@@ -212,12 +222,31 @@ namespace LeftUsbGuard
         [DataMember] public int Count;
         [DataMember(EmitDefaultValue = false)] public string PortAlias;
 
+        // Parse cache (0 = not parsed yet, -1 = unparsable). A single 64-bit field keeps reads atomic across threads.
+        private long _parsedTicks;
+
+        public static string FormatTimestamp(DateTime time)
+        {
+            // Invariant culture: avoids non-Gregorian calendars (e.g. th-TH) writing/reading shifted years.
+            return time.ToString(TimestampFormat, CultureInfo.InvariantCulture);
+        }
+
         public DateTime ParsedTime
         {
             get
             {
+                long cached = _parsedTicks;
+                if (cached > 0) return new DateTime(cached);
+                if (cached < 0) return DateTime.MinValue;
+
                 DateTime dt;
-                if (DateTime.TryParse(Timestamp, out dt)) return dt;
+                if (DateTime.TryParseExact(Timestamp, TimestampFormat, CultureInfo.InvariantCulture, DateTimeStyles.None, out dt) ||
+                    DateTime.TryParse(Timestamp, CultureInfo.InvariantCulture, DateTimeStyles.None, out dt))
+                {
+                    _parsedTicks = dt.Ticks > 0 ? dt.Ticks : -1;
+                    return dt;
+                }
+                _parsedTicks = -1;
                 return DateTime.MinValue;
             }
         }
@@ -240,8 +269,18 @@ namespace LeftUsbGuard
         public string HubError = string.Empty;
 
         public int PortNumber = 0;
+        // Connector-level capability (primary lane OR its companion lane). A physical USB 3.x Type-A / Type-C
+        // connector is exposed by xHCI as two logical ports: a USB 2.0 lane and a SuperSpeed lane.
         public bool PortSupportsUsb2 = true;
         public bool PortSupportsUsb3 = false;
+        public bool ActiveLaneSupportsUsb3 = false;
+        public bool IsTypeC = false;
+
+        // Companion lane (reported by firmware via IOCTL_USB_GET_PORT_CONNECTOR_PROPERTIES)
+        public int ActivePortNumber = 0;
+        public int CompanionPortNumber = 0;
+        public string CompanionHubName = string.Empty; // non-empty only when the companion lives on a different hub
+        public bool OnCompanionPort = false;
 
         public int ConnectionStatus = 0; // USB_CONNECTION_STATUS
         public string ConnectionStatusText = "未连接";
@@ -304,9 +343,27 @@ namespace LeftUsbGuard
         {
             get
             {
-                if (PortSupportsUsb3) return "USB 3.x";
-                if (PortSupportsUsb2) return "USB 2.0";
-                return "USB 1.x";
+                string cap = PortSupportsUsb3 ? "USB 3.x" : (PortSupportsUsb2 ? "USB 2.0" : "USB 1.x");
+                return IsTypeC ? cap + " Type-C" : cap;
+            }
+        }
+
+        public string CompanionText
+        {
+            get
+            {
+                if (CompanionPortNumber <= 0) return string.Empty;
+                string where = string.IsNullOrEmpty(CompanionHubName) ? string.Empty : (CompanionHubName + " ");
+                return string.Format("Port #{0} ⇄ {1}Port #{2}", PortNumber, where, CompanionPortNumber);
+            }
+        }
+
+        public string ActiveLaneText
+        {
+            get
+            {
+                if (!OnCompanionPort) return "Port #" + PortNumber;
+                return string.Format("Port #{0}（配对{1}通道）", ActivePortNumber, ActiveLaneSupportsUsb3 ? " USB 3.x " : " USB 2.0 ");
             }
         }
 
@@ -351,7 +408,20 @@ namespace LeftUsbGuard
         public int PortNumber = 0;
         public string PortLocationPathPci = string.Empty;
         public string PortLocationPathAcpi = string.Empty;
+
+        // Lane-level capability returned by the hub for this exact logical port.
+        public bool LaneSupportsUsb2 = true;
+        public bool LaneSupportsUsb3 = false;
+
+        // Connector-level capability (this lane OR its companion lane). A physical USB 3.x connector is
+        // represented by xHCI as two logical hub ports with paired USB 2.0 and SuperSpeed lanes.
+        public bool PortSupportsUsb2 = true;
         public bool PortSupportsUsb3 = false;
+        public bool IsTypeC = false;
+        public int CompanionPortNumber = 0;
+        public bool CompanionSupportsUsb3 = false;
+        public string CompanionHubInstanceId = string.Empty;
+        public string CompanionHubDisplayName = string.Empty;
 
         public int ConnectionStatus = 0;
         public string ConnectionStatusText = "未连接";
@@ -403,12 +473,33 @@ namespace LeftUsbGuard
             }
         }
 
+        public string ConnectorText
+        {
+            get
+            {
+                string cap = PortSupportsUsb3 ? "USB 3.x" : (PortSupportsUsb2 ? "USB 2.0" : "USB 1.x");
+                return IsTypeC ? cap + " Type-C" : cap;
+            }
+        }
+
+        public string CompanionText
+        {
+            get
+            {
+                if (CompanionPortNumber <= 0) return string.Empty;
+                if (!string.IsNullOrEmpty(CompanionHubDisplayName))
+                    return string.Format("Port #{0} ⇄ [{1}] Port #{2}", PortNumber, CompanionHubDisplayName, CompanionPortNumber);
+                return string.Format("Port #{0} ⇄ Port #{1}", PortNumber, CompanionPortNumber);
+            }
+        }
+
         public TargetPortConfig ToTargetConfig(string customAlias)
         {
             string alias = customAlias;
             if (string.IsNullOrWhiteSpace(alias))
             {
                 string speedTag = PortSupportsUsb3 ? "USB 3.x" : "USB 2.0";
+                if (IsTypeC) speedTag += " Type-C";
                 alias = string.Format("{0} Port #{1} ({2})",
                     IsRootHub ? "主板根口" : "集线器口", PortNumber, speedTag);
             }
@@ -427,6 +518,7 @@ namespace LeftUsbGuard
     public static class AppStorage
     {
         private static readonly object FileLock = new object();
+        private static readonly UTF8Encoding Utf8NoBom = new UTF8Encoding(false);
 
         public static string DataDir
         {
@@ -474,7 +566,9 @@ namespace LeftUsbGuard
         public static void SaveConfig(AppConfig cfg)
         {
             if (cfg == null) return;
-            cfg.Normalize();
+            // Work on a private copy: callers may have handed us the engine's live config object.
+            AppConfig normalized = cfg.Clone();
+            normalized.Normalize();
             lock (FileLock)
             {
                 try
@@ -483,24 +577,9 @@ namespace LeftUsbGuard
                     var ser = new DataContractJsonSerializer(typeof(AppConfig));
                     using (var fs = File.Create(tmpPath))
                     {
-                        ser.WriteObject(fs, cfg);
+                        ser.WriteObject(fs, normalized);
                     }
-                    if (File.Exists(ConfigPath))
-                    {
-                        try
-                        {
-                            File.Replace(tmpPath, ConfigPath, null);
-                        }
-                        catch
-                        {
-                            File.Copy(tmpPath, ConfigPath, true);
-                            File.Delete(tmpPath);
-                        }
-                    }
-                    else
-                    {
-                        File.Move(tmpPath, ConfigPath);
-                    }
+                    ReplaceFileFromTemp(tmpPath, ConfigPath);
                 }
                 catch { }
             }
@@ -520,7 +599,7 @@ namespace LeftUsbGuard
                         ser.WriteObject(ms, ev);
                         line = Encoding.UTF8.GetString(ms.ToArray());
                     }
-                    File.AppendAllText(EventsPath, line + Environment.NewLine, Encoding.UTF8);
+                    File.AppendAllText(EventsPath, line + Environment.NewLine, Utf8NoBom);
                 }
                 catch { }
             }
@@ -553,23 +632,21 @@ namespace LeftUsbGuard
                         catch { }
                     }
 
-                    // Trim very old records when file grows large
-                    if (lines.Length > 2500 && result.Count < lines.Length)
+                    // Keep the JSONL store bounded: retain the newest 1500 events once the file exceeds 2500 lines.
+                    const int MaxStoredLines = 2500;
+                    const int KeptEvents = 1500;
+                    if (lines.Length > MaxStoredLines)
                     {
-                        var keep = new List<string>();
-                        int start = Math.Max(0, result.Count - 1500);
-                        for (int i = start; i < result.Count; i++)
-                        {
-                            using (var ms = new MemoryStream())
-                            {
-                                ser.WriteObject(ms, result[i]);
-                                keep.Add(Encoding.UTF8.GetString(ms.ToArray()));
-                            }
-                        }
+                        if (result.Count > KeptEvents)
+                            result.RemoveRange(0, result.Count - KeptEvents);
+
+                        var keep = new List<string>(result.Count);
+                        foreach (MonitorEvent ev in result)
+                            keep.Add(SerializeMonitorEvent(ser, ev));
+
                         string tmp = EventsPath + ".tmp";
-                        File.WriteAllLines(tmp, keep.ToArray(), Encoding.UTF8);
-                        File.Copy(tmp, EventsPath, true);
-                        File.Delete(tmp);
+                        File.WriteAllLines(tmp, keep.ToArray(), Utf8NoBom);
+                        ReplaceFileFromTemp(tmp, EventsPath);
                     }
                 }
                 catch { }
@@ -597,11 +674,40 @@ namespace LeftUsbGuard
                 try
                 {
                     string entry = string.Format(
-                        "[{0:yyyy-MM-dd HH:mm:ss}] [{1}] {2}\r\n\r\n",
-                        DateTime.Now, context, ex != null ? ex.ToString() : "(null)");
+                        CultureInfo.InvariantCulture,
+                        "[{0}] [{1}] {2}\r\n\r\n",
+                        MonitorEvent.FormatTimestamp(DateTime.Now), context, ex != null ? ex.ToString() : "(null)");
                     File.AppendAllText(CrashLogPath, entry, Encoding.UTF8);
                 }
                 catch { }
+            }
+        }
+
+        private static string SerializeMonitorEvent(DataContractJsonSerializer ser, MonitorEvent ev)
+        {
+            using (var ms = new MemoryStream())
+            {
+                ser.WriteObject(ms, ev);
+                return Encoding.UTF8.GetString(ms.ToArray());
+            }
+        }
+
+        private static void ReplaceFileFromTemp(string tmpPath, string destinationPath)
+        {
+            if (File.Exists(destinationPath))
+            {
+                try
+                {
+                    File.Replace(tmpPath, destinationPath, null);
+                    return;
+                }
+                catch { }
+                File.Copy(tmpPath, destinationPath, true);
+                File.Delete(tmpPath);
+            }
+            else
+            {
+                File.Move(tmpPath, destinationPath);
             }
         }
 
@@ -618,20 +724,27 @@ namespace LeftUsbGuard
             var sb = new StringBuilder();
             sb.AppendLine("# LeftUsbGuard USB 端口健康诊断报告");
             sb.AppendLine();
-            sb.AppendLine(string.Format("- **生成时间**：{0:yyyy-MM-dd HH:mm:ss}", DateTime.Now));
+            sb.AppendLine(string.Format(CultureInfo.InvariantCulture, "- **生成时间**：{0}", MonitorEvent.FormatTimestamp(DateTime.Now)));
             sb.AppendLine(string.Format("- **主机环境**：{0} ({1})", Environment.MachineName, Environment.OSVersion));
-            sb.AppendLine(string.Format("- **软件版本**：LeftUsbGuard v2.0.0"));
+            sb.AppendLine(string.Format("- **软件版本**：{0}", AppInfo.DisplayVersion));
             sb.AppendLine();
             sb.AppendLine("## 1. 监控目标物理端口");
             if (target != null && target.IsConfigured)
             {
                 sb.AppendLine(string.Format("- **端口别名**：{0}", target.EffectiveAlias));
-                sb.AppendLine(string.Format("- **端口号**：Port #{0}", target.PortNumber));
+                sb.AppendLine(string.Format("- **目标逻辑口**：Port #{0}", target.PortNumber));
                 sb.AppendLine(string.Format("- **PCI 路径**：`{0}`", target.ShortLocationText));
                 if (!string.IsNullOrWhiteSpace(target.PortLocationPathAcpi))
                     sb.AppendLine(string.Format("- **ACPI 路径**：`{0}`", target.PortLocationPathAcpi));
                 if (!string.IsNullOrWhiteSpace(target.HubInstanceId))
                     sb.AppendLine(string.Format("- **Hub 实例**：`{0}`", target.HubInstanceId));
+                if (snap != null)
+                {
+                    sb.AppendLine(string.Format("- **物理接口能力**：{0}", snap.PortCapabilityText));
+                    sb.AppendLine(string.Format("- **当前活跃通道**：{0}", snap.ActiveLaneText));
+                    if (snap.CompanionPortNumber > 0)
+                        sb.AppendLine(string.Format("- **配对逻辑通道**：{0}", snap.CompanionText));
+                }
             }
             else
             {
@@ -642,7 +755,9 @@ namespace LeftUsbGuard
             sb.AppendLine("## 2. 当前实时硬件快照");
             sb.AppendLine(string.Format("- **健康评级**：{0}", health == HealthLevel.Critical ? "异常警报 (Critical)" : health == HealthLevel.Warning ? "轻度预警 (Warning)" : "健康稳定 (Healthy)"));
             sb.AppendLine(string.Format("- **Root Hub 探针**：{0}", snap.HubAccessible ? "在线可读" : ("不可访问 (" + snap.HubError + ")")));
-            sb.AppendLine(string.Format("- **端口硬件能力**：{0}", snap.PortCapabilityText));
+            sb.AppendLine(string.Format("- **端口硬件能力**：{0}  |  活跃通道：{1}", snap.PortCapabilityText, snap.ActiveLaneText));
+            if (snap.CompanionPortNumber > 0)
+                sb.AppendLine(string.Format("- **配对通道拓扑**：{0}", snap.CompanionText));
             sb.AppendLine(string.Format("- **连接状态**：{0} (Code {1})", snap.ConnectionStatusText, snap.ConnectionStatus));
             if (snap.IsConnected)
             {
@@ -664,6 +779,48 @@ namespace LeftUsbGuard
             sb.AppendLine(string.Format("- **本次运行存储 I/O 报错**：{0} 条", sessionDiskErrors));
             sb.AppendLine(string.Format("- **近 7 天异常记录总数**：{0} 次", sevenDayAnomalies));
             sb.AppendLine(string.Format("- **近 7 天存储 I/O 累计报错**：{0} 条", sevenDayDiskErrors));
+
+            // Per-category breakdown helps distinguish an isolated port reset from a sustained I/O fault.
+            sb.AppendLine();
+            sb.AppendLine("### 近 7 天异常类型分布");
+            sb.AppendLine();
+            sb.AppendLine("| 类型 | 记录数 | 累计次数 |");
+            sb.AppendLine("|---|---|---|");
+            var categoryTotals = new Dictionary<string, int[]>(StringComparer.OrdinalIgnoreCase);
+            DateTime sevenDayCutoff = DateTime.Now.AddDays(-7);
+            if (events != null)
+            {
+                foreach (MonitorEvent ev in events)
+                {
+                    if (ev == null || ev.Severity < (int)EventSeverity.Warning) continue;
+                    if (ev.ParsedTime < sevenDayCutoff) continue;
+                    string category = string.IsNullOrWhiteSpace(ev.Category) ? "未分类" : ev.Category;
+                    int[] totals;
+                    if (!categoryTotals.TryGetValue(category, out totals))
+                    {
+                        totals = new int[2];
+                        categoryTotals[category] = totals;
+                    }
+                    totals[0]++;
+                    totals[1] += Math.Max(1, ev.Count);
+                }
+            }
+            var orderedCategories = new List<KeyValuePair<string, int[]>>(categoryTotals);
+            orderedCategories.Sort((a, b) =>
+            {
+                int byTotal = b.Value[1].CompareTo(a.Value[1]);
+                if (byTotal != 0) return byTotal;
+                return b.Value[0].CompareTo(a.Value[0]);
+            });
+            int categoryRows = 0;
+            foreach (var pair in orderedCategories)
+            {
+                sb.AppendLine(string.Format("| {0} | {1} | {2} |",
+                    pair.Key.Replace("|", "\\|"), pair.Value[0], pair.Value[1]));
+                categoryRows++;
+            }
+            if (categoryRows == 0)
+                sb.AppendLine("| 正常 | 0 | 0 |");
 
             sb.AppendLine();
             sb.AppendLine("## 4. 近期异常事件记录（最多最近 150 条）");

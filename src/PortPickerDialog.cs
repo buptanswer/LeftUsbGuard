@@ -1,7 +1,9 @@
 using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Threading;
 using System.Windows.Forms;
+using WinFormsTimer = System.Windows.Forms.Timer;
 
 namespace LeftUsbGuard
 {
@@ -18,13 +20,19 @@ namespace LeftUsbGuard
         private readonly CheckBox _chkShowEmpty;
         private readonly CheckBox _chkShowVirtual;
         private readonly Button _btnDetect;
+        private readonly Button _btnRefresh;
         private readonly Button _btnOk;
 
-        private readonly Timer _detectTimer;
+        private readonly WinFormsTimer _detectTimer;
         private bool _detecting = false;
+        private bool _aliasDirty = false;
+        private bool _suppressAliasChange = false;
+        private int _scanInProgress = 0;
         private Dictionary<string, string> _baselineSignatures = new Dictionary<string, string>();
         private List<UsbPortSummary> _allPorts = new List<UsbPortSummary>();
         private UsbPortSummary _selectedPort = null;
+
+        private delegate void TopologyScanCompleted(List<UsbHubSummary> hubs, Exception error);
 
         public TargetPortConfig SelectedTarget { get; private set; }
 
@@ -51,6 +59,7 @@ namespace LeftUsbGuard
                 Padding = new Padding(14),
                 BackColor = Theme.BgApp
             };
+            root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
             root.RowStyles.Add(new RowStyle(SizeType.AutoSize));      // Top instructions / live detect banner
             root.RowStyles.Add(new RowStyle(SizeType.Percent, 100f)); // Port table
             root.RowStyles.Add(new RowStyle(SizeType.AutoSize));      // Alias editor
@@ -97,6 +106,7 @@ namespace LeftUsbGuard
                 Padding = new Padding(10),
                 Margin = new Padding(0, 0, 0, 10)
             };
+            listPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
             listPanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             listPanel.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
 
@@ -135,23 +145,23 @@ namespace LeftUsbGuard
             };
             _chkShowVirtual.CheckedChanged += (s, e) => RebuildListView();
 
-            var btnRefresh = Theme.CreateButton("刷新列表", Theme.BtnSecondary, 88, 28);
-            btnRefresh.Margin = new Padding(0);
-            btnRefresh.Click += (s, e) => ReloadTopology(true);
+            _btnRefresh = Theme.CreateButton("刷新列表", Theme.BtnSecondary, 88, 28);
+            _btnRefresh.Margin = new Padding(0);
+            _btnRefresh.Click += (s, e) => RefreshTopologyFromButton();
 
             toolRow.Controls.Add(lblListHeader);
             toolRow.Controls.Add(_chkShowEmpty);
             toolRow.Controls.Add(_chkShowVirtual);
-            toolRow.Controls.Add(btnRefresh);
+            toolRow.Controls.Add(_btnRefresh);
             listPanel.Controls.Add(toolRow, 0, 0);
 
-            _portList = new DarkListView { Dock = DockStyle.Fill };
-            _portList.Columns.Add("所属 USB Hub / 控制器", 220);
-            _portList.Columns.Add("端口", 68);
-            _portList.Columns.Add("规格 / 速率", 125);
-            _portList.Columns.Add("当前接入设备", 215);
-            _portList.Columns.Add("VID:PID", 90);
-            _portList.Columns.Add("PCI 物理路径", 220);
+            _portList = new DarkListView { Dock = DockStyle.Fill, ShowItemToolTips = true };
+            _portList.Columns.Add("所属 USB Hub / 控制器", 190);
+            _portList.Columns.Add("端口（⇄ 配对）", 84);
+            _portList.Columns.Add("接口规格 / 速率", 140);
+            _portList.Columns.Add("当前接入设备", 180);
+            _portList.Columns.Add("VID:PID", 82);
+            _portList.Columns.Add("PCI 物理路径", 190);
             _portList.SelectedIndexChanged += OnSelectionChanged;
             _portList.DoubleClick += (s, e) => ConfirmSelection();
             _portList.Resize += (s, e) => FitLastColumn();
@@ -190,6 +200,10 @@ namespace LeftUsbGuard
                 Font = Theme.FontBody,
                 Text = currentTarget != null && currentTarget.IsConfigured ? currentTarget.EffectiveAlias : string.Empty
             };
+            _txtAlias.TextChanged += (s, e) =>
+            {
+                if (!_suppressAliasChange) _aliasDirty = true;
+            };
             aliasRow.Controls.Add(lblAlias, 0, 0);
             aliasRow.Controls.Add(_txtAlias, 1, 0);
             root.Controls.Add(aliasRow, 0, 2);
@@ -222,57 +236,142 @@ namespace LeftUsbGuard
 
             Controls.Add(root);
 
-            _detectTimer = new Timer { Interval = 380 };
+            _detectTimer = new WinFormsTimer { Interval = 380 };
             _detectTimer.Tick += OnDetectTick;
+
+            Theme.ApplyHighDpiScale(this);
         }
 
         protected override void OnShown(EventArgs e)
         {
             base.OnShown(e);
-            ReloadTopology(true);
             FitLastColumn();
+            BeginTopologyScan((hubs, error) =>
+            {
+                if (error != null) ShowScanError(error);
+                else ApplyTopology(hubs, true);
+            });
         }
 
-        private void ReloadTopology(bool preserveSelection)
+        private bool BeginTopologyScan(TopologyScanCompleted onCompleted)
+        {
+            if (Interlocked.CompareExchange(ref _scanInProgress, 1, 0) != 0)
+                return false;
+
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                List<UsbHubSummary> hubs = null;
+                Exception error = null;
+                try
+                {
+                    hubs = NativeUsb.EnumerateAllUsbPorts();
+                }
+                catch (Exception ex)
+                {
+                    error = ex;
+                    hubs = new List<UsbHubSummary>();
+                }
+
+                try
+                {
+                    if (IsDisposed || !IsHandleCreated)
+                    {
+                        Interlocked.Exchange(ref _scanInProgress, 0);
+                        return;
+                    }
+
+                    BeginInvoke((Action)(() =>
+                    {
+                        Interlocked.Exchange(ref _scanInProgress, 0);
+                        if (IsDisposed) return;
+                        if (onCompleted != null) onCompleted(hubs, error);
+                    }));
+                }
+                catch
+                {
+                    Interlocked.Exchange(ref _scanInProgress, 0);
+                }
+            });
+            return true;
+        }
+
+        private void RefreshTopologyFromButton()
+        {
+            if (_btnRefresh == null || !_btnRefresh.Enabled) return;
+            _btnRefresh.Enabled = false;
+            _btnRefresh.Text = "刷新中...";
+            bool started = BeginTopologyScan((hubs, error) =>
+            {
+                _btnRefresh.Enabled = true;
+                _btnRefresh.Text = "刷新列表";
+                if (_detecting) StopDetectMode(false, null);
+                if (error != null)
+                {
+                    ShowScanError(error);
+                    return;
+                }
+                ApplyTopology(hubs, true);
+            });
+            if (!started)
+            {
+                _btnRefresh.Enabled = true;
+                _btnRefresh.Text = "刷新列表";
+            }
+        }
+
+        private void ApplyTopology(List<UsbHubSummary> hubs, bool preserveSelection)
         {
             string prevKey = _selectedPort != null ? _selectedPort.Key : null;
             _allPorts.Clear();
-
-            List<UsbHubSummary> hubs = NativeUsb.EnumerateAllUsbPorts();
-            foreach (UsbHubSummary hub in hubs)
+            if (hubs != null)
             {
-                foreach (UsbPortSummary p in hub.Ports)
+                foreach (UsbHubSummary hub in hubs)
                 {
-                    _allPorts.Add(p);
+                    foreach (UsbPortSummary p in hub.Ports)
+                        _allPorts.Add(p);
                 }
             }
 
             RebuildListView();
 
-            // Select matching previous port or initial target port
-            if (preserveSelection)
+            if (!preserveSelection) return;
+            foreach (ListViewItem item in _portList.Items)
             {
-                foreach (ListViewItem item in _portList.Items)
+                var ps = item.Tag as UsbPortSummary;
+                if (ps == null) continue;
+                bool match = !string.IsNullOrEmpty(prevKey)
+                    ? ps.Key == prevKey
+                    : IsInitialTarget(ps);
+                if (match)
                 {
-                    var ps = item.Tag as UsbPortSummary;
-                    if (ps == null) continue;
-                    bool match = false;
-                    if (!string.IsNullOrEmpty(prevKey) && ps.Key == prevKey)
-                        match = true;
-                    else if (string.IsNullOrEmpty(prevKey) && _initialTarget != null && _initialTarget.IsConfigured &&
-                             ps.PortNumber == _initialTarget.PortNumber &&
-                             (string.Equals(ps.HubLocationPathPci, _initialTarget.HubLocationPath, StringComparison.OrdinalIgnoreCase) ||
-                              string.Equals(ps.HubInstanceId, _initialTarget.HubInstanceId, StringComparison.OrdinalIgnoreCase)))
-                        match = true;
-
-                    if (match)
-                    {
-                        item.Selected = true;
-                        item.EnsureVisible();
-                        break;
-                    }
+                    item.Selected = true;
+                    item.EnsureVisible();
+                    break;
                 }
             }
+        }
+
+        private bool IsInitialTarget(UsbPortSummary ps)
+        {
+            return ps != null && _initialTarget != null && _initialTarget.IsConfigured &&
+                   ps.PortNumber == _initialTarget.PortNumber &&
+                   (string.Equals(ps.HubLocationPathPci, _initialTarget.HubLocationPath, StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(ps.HubInstanceId, _initialTarget.HubInstanceId, StringComparison.OrdinalIgnoreCase));
+        }
+
+        private void ShowScanError(Exception ex)
+        {
+            _lblDetectBanner.ForeColor = Theme.AccentAmber;
+            _lblDetectBanner.Text = "读取 USB 拓扑失败：" + (ex != null ? ex.Message : "未知错误");
+        }
+
+        private static List<UsbPortSummary> FlattenPorts(List<UsbHubSummary> hubs)
+        {
+            var ports = new List<UsbPortSummary>();
+            if (hubs == null) return ports;
+            foreach (UsbHubSummary hub in hubs)
+                ports.AddRange(hub.Ports);
+            return ports;
         }
 
         private void RebuildListView()
@@ -287,12 +386,19 @@ namespace LeftUsbGuard
                     if (!_chkShowEmpty.Checked && !p.IsConnected) continue;
 
                     string hubLabel = p.IsRootHub ? "[主板] " + p.HubDisplayName : "[外置] " + p.HubDisplayName;
-                    string portCol = "Port #" + p.PortNumber;
+                    string portCol = p.CompanionPortNumber > 0
+                        ? string.Format("#{0} ⇄ #{1}", p.PortNumber, p.CompanionPortNumber)
+                        : "Port #" + p.PortNumber;
+                    string specCol = p.IsConnected
+                        ? p.ConnectorText + " · " + p.SpeedShortText
+                        : p.ConnectorText;
                     string devCol = p.IsConnected ? string.Format("{0} ({1})", p.DeviceName, p.RoleTag) : "空闲";
                     string pciCol = string.IsNullOrWhiteSpace(p.PortLocationPathPci) ? p.HubInstanceId : p.PortLocationPathPci;
 
-                    var item = new ListViewItem(new[] { hubLabel, portCol, p.SpeedShortText, devCol, p.VidPid, pciCol });
+                    var item = new ListViewItem(new[] { hubLabel, portCol, specCol, devCol, p.VidPid, pciCol });
                     item.Tag = p;
+                    if (p.CompanionPortNumber > 0)
+                        item.ToolTipText = "配对通道：" + p.CompanionText;
                     if (p.IsConnected)
                         item.ForeColor = p.DeviceIsHub ? Theme.AccentBlue : Theme.AccentGreen;
                     else
@@ -315,34 +421,58 @@ namespace LeftUsbGuard
                 return;
             }
 
-            // Snapshot baseline state of all ports
-            ReloadTopology(false);
-            _baselineSignatures.Clear();
-            foreach (UsbPortSummary p in _allPorts)
-            {
-                _baselineSignatures[p.Key] = BuildPortSignature(p);
-            }
+            if (!_btnDetect.Enabled) return;
+            _btnDetect.Enabled = false;
+            _btnDetect.Text = "正在读取拓扑...";
 
-            _detecting = true;
-            _btnDetect.Text = "停止插拔定位...";
-            _btnDetect.BackColor = Theme.BtnDanger;
-            _lblDetectBanner.ForeColor = Theme.AccentAmber;
-            _lblDetectBanner.Text = "正在监听所有 USB 端口变动... 请现在将任意 USB 设备（U盘、读卡器、鼠标接收器等）插入或拔出你想监控的物理端口！";
-            _detectTimer.Start();
+            bool started = BeginTopologyScan((hubs, error) =>
+            {
+                if (IsDisposed) return;
+                _btnDetect.Enabled = true;
+                _btnDetect.Text = "开始插拔自动定位";
+                if (error != null)
+                {
+                    ShowScanError(error);
+                    return;
+                }
+
+                // Build the baseline from one fresh topology snapshot, entirely off the UI thread.
+                ApplyTopology(hubs, true);
+                _baselineSignatures.Clear();
+                foreach (UsbPortSummary p in _allPorts)
+                    _baselineSignatures[p.Key] = BuildPortSignature(p);
+
+                _detecting = true;
+                _btnDetect.Text = "停止插拔定位...";
+                _btnDetect.BackColor = Theme.BtnDanger;
+                _lblDetectBanner.ForeColor = Theme.AccentAmber;
+                _lblDetectBanner.Text = "正在监听所有 USB 端口变动... 请现在将任意 USB 设备（U盘、读卡器、鼠标接收器等）插入或拔出你想监控的物理端口！";
+                _detectTimer.Start();
+            });
+
+            if (!started)
+            {
+                _btnDetect.Enabled = true;
+                _btnDetect.Text = "开始插拔自动定位";
+            }
         }
 
         private void StopDetectMode(bool detected, UsbPortSummary matchedPort)
         {
             _detecting = false;
             _detectTimer.Stop();
+            _btnDetect.Enabled = true;
             _btnDetect.Text = "开始插拔自动定位";
             _btnDetect.BackColor = Theme.BtnTeal;
 
             if (detected && matchedPort != null)
             {
                 _lblDetectBanner.ForeColor = Theme.AccentGreen;
-                _lblDetectBanner.Text = string.Format("✅ 已自动定位到变动端口：{0} Port #{1}（{2}），请确认下方名称后点击「锁定监控此端口」！",
-                    matchedPort.HubDisplayName, matchedPort.PortNumber,
+                string pairText = matchedPort.CompanionPortNumber > 0
+                    ? ("，配对 Port #" + matchedPort.CompanionPortNumber)
+                    : string.Empty;
+                _lblDetectBanner.Text = string.Format("✅ 已自动定位到变动端口：{0} Port #{1}{2}（{3}），请确认下方名称后点击「锁定监控此端口」！",
+                    matchedPort.HubDisplayName, matchedPort.PortNumber, pairText,
                     matchedPort.IsConnected ? ("当前设备: " + matchedPort.DeviceName) : "刚刚拔出设备");
             }
             else
@@ -356,12 +486,20 @@ namespace LeftUsbGuard
         {
             if (!_detecting) return;
 
-            List<UsbHubSummary> hubs = NativeUsb.EnumerateAllUsbPorts();
-            UsbPortSummary changedPort = null;
-
-            foreach (UsbHubSummary hub in hubs)
+            // Enumeration takes tens of milliseconds and used to block the UI every 380 ms. Scan on a
+            // worker thread and only marshal the completion callback back to the dialog.
+            bool started = BeginTopologyScan((hubs, error) =>
             {
-                foreach (UsbPortSummary p in hub.Ports)
+                if (!_detecting || IsDisposed) return;
+                if (error != null)
+                {
+                    StopDetectMode(false, null);
+                    ShowScanError(error);
+                    return;
+                }
+
+                UsbPortSummary changedPort = null;
+                foreach (UsbPortSummary p in FlattenPorts(hubs))
                 {
                     string sig = BuildPortSignature(p);
                     string oldSig;
@@ -379,15 +517,16 @@ namespace LeftUsbGuard
                         changedPort = p;
                     }
                 }
-            }
 
-            if (changedPort != null)
-            {
-                _chkShowEmpty.Checked = true;
-                ReloadTopology(false);
-                SelectPortByKey(changedPort.Key);
-                StopDetectMode(true, changedPort);
-            }
+                if (changedPort != null)
+                {
+                    _chkShowEmpty.Checked = true;
+                    ApplyTopology(hubs, false);
+                    SelectPortByKey(changedPort.Key);
+                    StopDetectMode(true, changedPort);
+                }
+            });
+            if (!started) return; // a previous scan is still running; the timer will retry
         }
 
         private void SelectPortByKey(string key)
@@ -417,19 +556,35 @@ namespace LeftUsbGuard
                 _selectedPort = _portList.SelectedItems[0].Tag as UsbPortSummary;
                 _btnOk.Enabled = _selectedPort != null;
 
-                if (_selectedPort != null && string.IsNullOrWhiteSpace(_txtAlias.Text))
-                {
-                    string speedTag = _selectedPort.PortSupportsUsb3 ? "USB 3.x" : "USB 2.0";
-                    _txtAlias.Text = string.Format("{0} Port #{1} ({2})",
-                        _selectedPort.IsRootHub ? "物理 USB 口" : "集线器口",
-                        _selectedPort.PortNumber, speedTag);
-                }
+                if (_selectedPort != null && !_aliasDirty)
+                    ApplyAliasForSelection(_selectedPort);
             }
             else
             {
                 _selectedPort = null;
                 _btnOk.Enabled = false;
             }
+        }
+
+        private void ApplyAliasForSelection(UsbPortSummary ps)
+        {
+            string alias = null;
+            if (IsInitialTarget(ps) && _initialTarget != null &&
+                !string.IsNullOrWhiteSpace(_initialTarget.DisplayAlias))
+            {
+                alias = _initialTarget.DisplayAlias.Trim();
+            }
+            if (string.IsNullOrWhiteSpace(alias))
+            {
+                string speedTag = (ps.PortSupportsUsb3 ? "USB 3.x" : "USB 2.0") +
+                                  (ps.IsTypeC ? " Type-C" : string.Empty);
+                alias = string.Format("{0} Port #{1} ({2})",
+                    ps.IsRootHub ? "物理 USB 口" : "集线器口", ps.PortNumber, speedTag);
+            }
+
+            _suppressAliasChange = true;
+            _txtAlias.Text = alias;
+            _suppressAliasChange = false;
         }
 
         private void ConfirmSelection()
@@ -446,7 +601,7 @@ namespace LeftUsbGuard
             int fixedW = 0;
             for (int i = 0; i < 5; i++) fixedW += _portList.Columns[i].Width;
             int remain = _portList.ClientSize.Width - fixedW - 20;
-            if (remain > 150) _portList.Columns[5].Width = remain;
+            if (remain > 90) _portList.Columns[5].Width = remain;
         }
 
         protected override void OnFormClosed(FormClosedEventArgs e)

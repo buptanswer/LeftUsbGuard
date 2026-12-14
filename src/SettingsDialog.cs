@@ -47,6 +47,7 @@ namespace LeftUsbGuard
                 Padding = new Padding(16),
                 BackColor = Theme.BgApp
             };
+            root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
             root.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
             root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
@@ -143,6 +144,8 @@ namespace LeftUsbGuard
             root.Controls.Add(footer, 0, 1);
 
             Controls.Add(root);
+
+            Theme.ApplyHighDpiScale(this);
         }
 
         private NumericUpDown AddNumericRow(TableLayoutPanel grid, int row, string label, int min, int max, int val, int inc = 1)
