@@ -1,0 +1,23 @@
+# Build artifacts
+*.exe
+*.dll
+*.pdb
+*.cache
+bin/
+obj/
+dist/
+out/
+
+# User / IDE files
+.vs/
+.vscode/
+*.user
+*.suo
+*.log
+*.tmp
+
+# Local diagnostic exports
+*diagnostic*.md
+*diagnostic*.txt
+*report*.md
+last_probe.txt
