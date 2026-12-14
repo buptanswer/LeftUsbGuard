@@ -11,7 +11,7 @@ namespace LeftUsbGuard
     public static class AppInfo
     {
         public const string Name = "LeftUsbGuard";
-        public const string Version = "2.1.0";
+        public const string Version = "2.1.1";
         public const string DisplayVersion = Name + " v" + Version;
     }
 
@@ -400,6 +400,7 @@ namespace LeftUsbGuard
         public string HubInstanceId = string.Empty;
         public string HubSymLink = string.Empty;
         public string HubDisplayName = string.Empty;
+        public string HubControllerName = string.Empty;
         public string HubLocationPathPci = string.Empty;
         public string HubLocationPathAcpi = string.Empty;
         public bool IsRootHub = false;

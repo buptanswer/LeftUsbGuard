@@ -327,6 +327,7 @@ namespace LeftUsbGuard
                                         HubInstanceId = hub.InstanceId,
                                         HubSymLink = hub.SymLink,
                                         HubDisplayName = hub.DisplayName,
+                                        HubControllerName = hub.ControllerName,
                                         HubLocationPathPci = hub.LocationPathPci,
                                         HubLocationPathAcpi = hub.LocationPathAcpi,
                                         IsRootHub = hub.IsRootHub,

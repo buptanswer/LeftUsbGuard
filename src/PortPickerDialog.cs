@@ -156,8 +156,8 @@ namespace LeftUsbGuard
             listPanel.Controls.Add(toolRow, 0, 0);
 
             _portList = new DarkListView { Dock = DockStyle.Fill, ShowItemToolTips = true };
-            _portList.Columns.Add("所属 USB Hub / 控制器", 190);
-            _portList.Columns.Add("端口（⇄ 配对）", 84);
+            _portList.Columns.Add("所属 USB Hub", 190);
+            _portList.Columns.Add("端口 ⇄ 配对", 92);
             _portList.Columns.Add("接口规格 / 速率", 140);
             _portList.Columns.Add("当前接入设备", 180);
             _portList.Columns.Add("VID:PID", 82);
@@ -334,7 +334,11 @@ namespace LeftUsbGuard
 
             RebuildListView();
 
-            if (!preserveSelection) return;
+            if (!preserveSelection)
+            {
+                FitLastColumn();
+                return;
+            }
             foreach (ListViewItem item in _portList.Items)
             {
                 var ps = item.Tag as UsbPortSummary;
@@ -349,6 +353,7 @@ namespace LeftUsbGuard
                     break;
                 }
             }
+            FitLastColumn();
         }
 
         private bool IsInitialTarget(UsbPortSummary ps)
@@ -397,8 +402,15 @@ namespace LeftUsbGuard
 
                     var item = new ListViewItem(new[] { hubLabel, portCol, specCol, devCol, p.VidPid, pciCol });
                     item.Tag = p;
-                    if (p.CompanionPortNumber > 0)
-                        item.ToolTipText = "配对通道：" + p.CompanionText;
+                    string tip = "Hub：" + p.HubDisplayName;
+                    if (!string.IsNullOrWhiteSpace(p.HubControllerName))
+                        tip += Environment.NewLine + "控制器：" + p.HubControllerName;
+                    tip += Environment.NewLine + "端口：" +
+                           (p.CompanionPortNumber > 0 ? p.CompanionText : "Port #" + p.PortNumber);
+                    tip += Environment.NewLine + "接入：" +
+                           (p.IsConnected ? p.DeviceName + "（" + p.RoleTag + "）" : "空闲");
+                    tip += Environment.NewLine + "PCI：" + pciCol;
+                    item.ToolTipText = tip;
                     if (p.IsConnected)
                         item.ForeColor = p.DeviceIsHub ? Theme.AccentBlue : Theme.AccentGreen;
                     else
@@ -600,7 +612,7 @@ namespace LeftUsbGuard
             if (_portList.Columns.Count < 6) return;
             int fixedW = 0;
             for (int i = 0; i < 5; i++) fixedW += _portList.Columns[i].Width;
-            int remain = _portList.ClientSize.Width - fixedW - 20;
+            int remain = _portList.ClientSize.Width - fixedW - 20 - SystemInformation.VerticalScrollBarWidth;
             if (remain > 90) _portList.Columns[5].Width = remain;
         }
 
