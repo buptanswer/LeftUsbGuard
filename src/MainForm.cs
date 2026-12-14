@@ -866,12 +866,7 @@ namespace LeftUsbGuard
             {
                 e.Cancel = true;
                 Hide();
-                if (!_engine.Config.TrayHintShown)
-                {
-                    _closeBalloonShown = true;
-                    try { BeginInvoke(new Action(ShowTrayLocationHintIfNeeded)); } catch { }
-                }
-                else if (!_closeBalloonShown && _engine.Config.NotificationsEnabled)
+                if (!_closeBalloonShown && _engine.Config.NotificationsEnabled)
                 {
                     _closeBalloonShown = true;
                     ShowTrayBalloon(2500, "LeftUsbGuard 仍在后台守护",
@@ -881,23 +876,6 @@ namespace LeftUsbGuard
                 return;
             }
             base.OnFormClosing(e);
-        }
-
-        private void ShowTrayLocationHintIfNeeded()
-        {
-            try
-            {
-                AppConfig current = _engine.Config;
-                if (current.TrayHintShown) return;
-
-                AppConfig cfg = current.Clone();
-                cfg.TrayHintShown = true;
-                _engine.ApplyConfig(cfg);
-
-                using (var dlg = new TrayHintDialog())
-                    dlg.ShowDialog();
-            }
-            catch (Exception ex) { AppStorage.LogCrash("TrayHint", ex); }
         }
 
         private void ShowTrayBalloon(int timeoutMs, string title, string body, ToolTipIcon icon)

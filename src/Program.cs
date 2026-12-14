@@ -254,11 +254,9 @@ namespace LeftUsbGuard
             // 1. Config serialization & defaults normalization
             try
             {
-                var cfg = new AppConfig { PollIntervalMs = 0, CriticalDropGapSeconds = 999, TrayHintShown = true };
+                var cfg = new AppConfig { PollIntervalMs = 0, CriticalDropGapSeconds = 999 };
                 cfg.Normalize();
-                AppConfig clone = cfg.Clone();
-                if (cfg.PollIntervalMs < 500 || cfg.CriticalDropGapSeconds > cfg.MicroDisconnectWindowSeconds ||
-                    !clone.TrayHintShown || new AppConfig().TrayHintShown)
+                if (cfg.PollIntervalMs < 500 || cfg.CriticalDropGapSeconds > cfg.MicroDisconnectWindowSeconds)
                 {
                     Console.WriteLine("[FAIL] AppConfig.Normalize bounds check failed.");
                     failures++;

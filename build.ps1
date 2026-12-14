@@ -40,7 +40,6 @@ $sources = @(
     (Join-Path $srcDir "PortPickerDialog.cs"),
     (Join-Path $srcDir "SettingsDialog.cs"),
     (Join-Path $srcDir "MouseStabilityDialog.cs"),
-    (Join-Path $srcDir "TrayHintDialog.cs"),
     (Join-Path $srcDir "MainForm.cs"),
     (Join-Path $srcDir "Program.cs")
 )
@@ -85,6 +84,18 @@ if ($LASTEXITCODE -ne 0) {
 
 $info = Get-Item $outExe
 Write-Output ("Build succeeded: {0} ({1:N0} bytes)" -f $info.FullName, $info.Length)
+
+# A sandboxed workspace may carry an inheritable Low integrity label. The compiler preserves it on
+# the output, and Windows then refuses to register its notification-area icon. Do not hide the build
+# output or alter its security descriptor here; just make the environment gotcha explicit.
+try {
+    $aclText = (& "$env:WINDIR\System32\icacls.exe" $outExe 2>$null | Out-String)
+    if ($aclText -match 'Mandatory Label\\Low Mandatory Level') {
+        Write-Warning ("Output inherited a Low integrity label from its workspace. Windows may not show " +
+            "its tray icon when launched outside a sandbox. Copy the exe to a normal user directory before running.")
+    }
+}
+catch { }
 
 if ($RunSelfTest) {
     Write-Output ""
