@@ -1,6 +1,6 @@
 # LeftUsbGuard — Windows 物理 USB 端口健康哨兵
 
-> **轻量、零依赖、反作弊安全的 Windows 物理 USB 接口健康监测与故障诊断工具。**  
+> **轻量、零依赖、低干扰的 Windows 物理 USB 接口健康监测与故障诊断工具。**
 > 单个原生可执行文件，无需安装任何额外运行库或管理员权限，精准锁定任意一个物理 USB 接口，实时捕获瞬断重连、静默总线复位、速度降级与静默刷屏的 `disk 51 / 11 / 153 / 157` 存储 I/O 报错；支持 x64 与 ARM64（AnyCPU）。
 
 ---
@@ -13,9 +13,18 @@
 - **插电竞鼠标 2.4G 接收器**：对局中偶尔出现 0.2~1 秒的神秘“微断流”或光标顿挫，既难以肉眼确认是端口问题还是无线干扰，又不敢在 **腾讯 ACE / Vanguard / EAC** 等反作弊环境下随便开全局鼠标钩子测试工具；
 - **故障定界与售后举证难**：系统自带的事件查看器日志繁杂且无法区分是哪个物理口导致的，想判断“是接口坏了还是外设坏了”，或给厂商售后提供可复现的时间线证据，非常痛苦。
 
-**LeftUsbGuard** 最初诞生于对 **机械革命 无界15X (AMD R7-8845HS)** 机身左侧 USB 2.0 口的深度排障，现已重构升级为 **通用版 v2.1**——开箱即支持 **任意 Windows 10/11 电脑的任意物理 USB 端口（主板 Root Hub 或外置拓展坞集线器）**，并保留对无界15X 左侧 USB 2.0 口的自动识别。
+**LeftUsbGuard** 最初诞生于对 **机械革命 无界15X (AMD R7-8845HS)** 机身左侧 USB 2.0 口的深度排障，现已重构升级为 **通用版 v2.2**——开箱即支持 **任意 Windows 10/11 电脑的任意物理 USB 端口（主板 Root Hub 或外置拓展坞集线器）**，并保留对无界15X 左侧 USB 2.0 口的自动识别。
 
 ---
+
+## v2.2.0 更新要点
+
+- **托盘入口更可靠、更易发现**：托盘图标改为在窗体句柄创建、消息循环启动后再挂载，兼顾正常启动与 `--minimized` 静默自启。首次关闭主窗口时显示深色引导，说明 Windows 11 的 `^` 隐藏图标面板、如何把图标拖到任务栏固定，并可直接打开任务栏设置；之后改为不打扰的托盘气泡。再次运行 exe 仍会唤回同一实例。
+- **单实例唤醒的线程安全加固**：后台实例收到“再次启动”信号时，即使主窗口句柄尚未创建，也只会把请求转交给 UI 线程处理，不再有跨线程 `Show()` 的竞态；隐藏窗口可被稳定唤回。
+- **通知健壮性**：托盘标题、正文按 WinForms 上限安全截断，长端口别名或长系统日志不再可能在 UI 线程抛出参数异常。
+- **高 DPI 界面修正**：修复 125%–200% 缩放下顶部状态横幅下方大片留白、时间线列表出现横向滚动条的问题，更多空间留给实时事件；列表列宽随滚动条和 DPI 自动适配。
+- **措辞更准确**：鼠标稳定度自测改为“对常见反作弊低干扰”，不再承诺“100% 友好”；明确软件采样值受系统调度和无线链路影响，应作为同环境相对对比而非硬件仪器结论。
+- **发布与可信度**：GitHub Actions 生成并随 Release 附带 `SHA256SUMS.txt`，并在标签发布时校验标签版本与程序版本一致。新增 [SECURITY.md](SECURITY.md) 与 [故障排查](docs/TROUBLESHOOTING.md)，如实说明当前构建尚未进行 Authenticode 代码签名，以及 SmartScreen 提示的成因和处理方式。
 
 ## v2.1.1 界面修正
 
@@ -53,15 +62,16 @@
 5. **睡眠 / 现代待机唤醒宽限**：订阅 `PowerModeChanged`，系统休眠唤醒后自动启用 10 秒总线恢复宽限期，杜绝 Modern Standby 唤醒时的瞬断误报。
 6. **一键导出 Markdown 诊断报告**：汇总端口 PCI/ACPI 硬件信息、目标/活跃/配对通道、实时快照、7 天统计与异常类型分布、异常时间线，直接用于深度排障或作为 **笔记本售后质保举证材料**。
 
-### 3. 反作弊 100% 友好的电竞鼠标稳定度示波自测
-- 按需在独立前台窗口内使用标准 Windows **Foreground Raw Input**（`dwFlags = 0`，不注册 `WH_MOUSE_LL` 全局鼠标钩子、不注入进程、关闭窗口立即 `RIDEV_REMOVE` 卸载）。
+### 3. 低干扰的前台电竞鼠标稳定度自测
+- 按需在独立前台窗口内使用标准 Windows **Foreground Raw Input**（`dwFlags = 0`，不注册 `WH_MOUSE_LL` 全局鼠标钩子、不注入进程、不加载驱动、关闭窗口立即 `RIDEV_REMOVE` 卸载）。这只是降低干扰，**不代表任何游戏或反作弊系统对其永久兼容**，请以游戏官方规则为准。
 - 自动锁定首个产生位移的鼠标设备，避免触摸板或第二只鼠标污染数据；点「清零重测」即可重新选择设备。
-- 采用 `Stopwatch.GetTimestamp()` 微秒级高精度计时，支持 **125 Hz ~ 8000 Hz** 高回报率电竞鼠标，过滤纯按键/滚轮包，实时绘制 **帧间隔示波图** 并统计 **实时 Hz / 峰值 Hz / 平均间隔 / P99 / 最大间隔 / 微卡顿 (>25ms) / 严重断流 (>60ms)**。
+- 采用 `Stopwatch.GetTimestamp()` 高精度计时，可采样 **125 Hz ~ 8000 Hz** 高回报率电竞鼠标，过滤纯按键/滚轮包，实时绘制 **帧间隔示波图** 并统计 **实时 Hz / 峰值 Hz / 平均间隔 / P99 / 最大间隔 / 微卡顿 (>25ms) / 严重断流 (>60ms)**。这些是软件侧观测到的表观间隔，包含 Windows 调度、无线链路和停手间隔（>350ms 不计入）的影响，适合固定环境下的 A/B 相对比较，不等同于硬件示波器测量。
 
 ### 4. 现代深色托盘仪表盘
 - 原生 Windows 10/11 深色标题栏（`DwmSetWindowAttribute`）、Per-Monitor V2 清单与高 DPI 窗体/控件缩放、无闪烁自绘深色时间线。
 - 端口列表与插拔定位在后台枚举，界面不卡顿；支持事件级别筛选、关键字搜索、双击详情弹窗与一键复制、全阈值参数可视化配置、托盘红/黄/绿状态灯。
 - 开机静默自启（不闪现窗口，自动校验注册表路径；旧文件已不存在时自动迁移自启项）、关闭窗口提示每个会话仅弹一次。
+- **Windows 11 托盘提示**：Win11 默认把新应用的托盘图标收进 `^` 隐藏图标面板，可在其中拖到任务栏固定；首次关闭窗口时软件会显示一次图文位置引导。
 
 ---
 
@@ -69,6 +79,8 @@
 
 ### 方式一：直接下载预编译版本（推荐）
 前往本仓库 [Releases](../../releases) 页面下载最新的 `LeftUsbGuard.exe`（绿色单文件，双击即用）。
+
+> **首次运行可能看到 SmartScreen**：本项目目前没有购买受信任的代码签名证书，Windows 可能弹出蓝色的 “Windows protected your PC / Unknown publisher”。请先按 [SECURITY.md](SECURITY.md) 核对来源和 `SHA256SUMS.txt`；确认信任后再选择 “More info → Run anyway”，不要盲目关闭 Defender。原因和彻底解决方式见下文。
 
 ### 方式二：零依赖源码编译
 任意 Windows 10 / 11 电脑均自带 `.NET Framework 4.x` 编译器（`csc.exe`），**无需安装 Visual Studio 或 .NET SDK**，在仓库根目录执行：
@@ -79,6 +91,8 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1 -RunSelfTest
 
 编译成功后将在当前目录生成 `LeftUsbGuard.exe` 并自动执行内置硬件自检。
 输出为 AnyCPU 程序：在 x64 Windows 上以 64 位运行，在 ARM64 Windows 上可使用原生 ARM64 运行环境；无需管理员权限。
+
+> **开发环境注意**：若源码目录位于受限沙箱工作区（带有低完整性标签），新编译的 exe 会继承该标签，Windows Shell 可能不显示它的托盘图标。将编译产物复制到普通用户目录后再运行，详见 [故障排查](docs/TROUBLESHOOTING.md)。
 
 ---
 
@@ -96,12 +110,36 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1 -RunSelfTest
 
 ---
 
+## 下载、SmartScreen 与文件校验
+
+- **为什么会被 SmartScreen 拦截？** 发布包没有 Authenticode 数字签名（`Get-AuthenticodeSignature` 为 `NotSigned`），且是下载量很少的新开源程序，没有 Microsoft 的 SmartScreen 信誉积累，所以会显示 “Windows protected your PC / Unknown publisher”。这表示“系统不认识这个发布者”，**既不是病毒确诊，也不代表程序已被证明安全**。
+- **现在怎么安全地运行？** 只从本仓库 Releases 下载，并用 `SHA256SUMS.txt`（或 Release 页面显示的 GitHub SHA-256 digest）核对文件。确认来源和哈希一致且你愿意信任该项目后，点击 “More info → Run anyway”。不想运行未签名二进制时，可按下方命令从源码自行编译或审计。
+- **为什么加了校验文件仍会提示？** 校验文件只能证明下载内容与本次构建一致，不能提供受信任发布者身份。要消除 “Unknown publisher”，需要由受信任 CA 签发代码签名证书（或使用受信任的云签名服务），在发布流程中对 exe 做带时间戳的 Authenticode 签名，并逐步积累信誉。自签名证书对普通用户仍会报未知发布者，本项目不会用这种方式伪装“已签名”。
+- **本地核对哈希（PowerShell）**：
+
+```powershell
+$expected = ((Get-Content .\SHA256SUMS.txt -Raw).Trim() -split '\s+')[0]
+$actual = (Get-FileHash .\LeftUsbGuard.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+$actual -eq $expected
+```
+
+---
+
+## 托盘图标、关闭窗口与后台驻留
+
+- 单击主窗口右上角 **×** 只是隐藏窗口，USB 端口监测仍在后台运行。托盘图标是一个彩色圆点：绿=健康稳定、黄=轻度预警、红=需处理异常。
+- **Windows 11 默认会把新应用的托盘图标放进任务栏右下角的 `^` 隐藏图标面板**，而不是直接贴在时钟旁。点击 `^` 找到 LeftUsbGuard 圆点，**用鼠标拖到任务栏上即可固定**；也可以在 `设置 → 个性化 → 任务栏 → 其他系统托盘图标` 中打开它。首次关闭窗口时会显示一次引导，并带有“打开任务栏设置”按钮。
+- 恢复窗口：双击托盘图标 / 右键选“打开监控仪表盘” / 再次运行 `LeftUsbGuard.exe`（第二实例只负责唤醒，自动退出）。彻底退出：右键托盘图标选“退出程序”，或在任务栏右键托盘图标关闭；结束进程属于强制退出，不保证托盘图标立刻从面板消失。
+- 完整排查步骤（包括沙箱工作区引起的低完整性 exe 不出现在托盘）见 [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)。
+
+---
+
 ## 数据存储位置
 
 所有配置与历史日志均保存在当前用户目录，不污染程序目录，卸载直接删除即可：
 
 - 目录：`%LocalAppData%\LeftUsbGuard\`
-  - `config.json`：目标物理端口绑定信息与监测阈值配置（原子写入）
+  - `config.json`：目标物理端口绑定信息、监测阈值配置与首次托盘引导标记（原子写入）
   - `events.jsonl`：近 30 天监测时间线持久化记录
   - `last_probe.txt`：最近一次 `--probe` 诊断快照
   - `crash.log`：仅在发生未捕获异常时生成的崩溃日志
@@ -127,9 +165,12 @@ LeftUsbGuard/
 │   ├── PortPickerDialog.cs      # USB 拓扑浏览器与「插拔自动定位」向导
 │   ├── SettingsDialog.cs        # 监测阈值与心跳参数设置窗口
 │   ├── MouseStabilityDialog.cs  # 前台 Raw Input 微秒级鼠标回报率与帧间隔示波自测窗口
+│   ├── TrayHintDialog.cs        # 首次关闭到托盘时的深色托盘位置引导
 │   └── Program.cs               # 单实例入口、全局异常捕获与 CLI 模式分发
 ├── .github/workflows/build.yml  # GitHub Actions 自动编译与自检 CI
 ├── build.ps1                    # 一键零依赖编译脚本（AnyCPU，自动查找 csc.exe）
+├── SECURITY.md                  # 未签名构建、SmartScreen 与 SHA-256 校验说明
+├── docs/TROUBLESHOOTING.md      # 托盘图标 / 关闭驻留 / 开发环境排查
 └── LICENSE                      # MIT License
 ```
 
@@ -139,6 +180,7 @@ LeftUsbGuard/
 
 - **零全局钩子**：后台运行时**绝不**安装 `SetWindowsHookEx`（`WH_MOUSE_LL` / `WH_KEYBOARD_LL`），不读取键盘按键，不注入任何进程内存，不加载任何内核驱动。
 - **纯本地离线**：无任何网络请求、无遥测数据上传，所有硬件探测均调用 Windows 官方只读用户态 API（`SetupAPI`、`CfgMgr32`、`DeviceIoControl`、`EventLogWatcher`）。
+- **不夸大保证**：Raw Input 前台采样不使用全局钩子、不注入、不加载驱动，但无法保证对所有游戏及其反作弊策略永久兼容；稳定度数据为软件侧表观值，不替代硬件测量与官方售后检测。
 
 ---
 

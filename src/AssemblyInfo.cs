@@ -2,7 +2,7 @@ using System.Reflection;
 using System.Runtime.InteropServices;
 
 [assembly: AssemblyTitle("LeftUsbGuard")]
-[assembly: AssemblyDescription("Windows Physical USB Port Health Sentinel & Anti-Cheat-Safe Mouse Polling Analyzer")]
+[assembly: AssemblyDescription("Windows Physical USB Port Health Sentinel & Low-Interference Foreground Mouse Polling Analyzer")]
 [assembly: AssemblyConfiguration("")]
 [assembly: AssemblyCompany("LeftUsbGuard Contributors")]
 [assembly: AssemblyProduct("LeftUsbGuard")]

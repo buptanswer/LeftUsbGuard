@@ -40,6 +40,7 @@ $sources = @(
     (Join-Path $srcDir "PortPickerDialog.cs"),
     (Join-Path $srcDir "SettingsDialog.cs"),
     (Join-Path $srcDir "MouseStabilityDialog.cs"),
+    (Join-Path $srcDir "TrayHintDialog.cs"),
     (Join-Path $srcDir "MainForm.cs"),
     (Join-Path $srcDir "Program.cs")
 )

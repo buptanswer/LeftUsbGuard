@@ -11,7 +11,7 @@ namespace LeftUsbGuard
     public static class AppInfo
     {
         public const string Name = "LeftUsbGuard";
-        public const string Version = "2.1.1";
+        public const string Version = "2.2.0";
         public const string DisplayVersion = Name + " v" + Version;
     }
 
@@ -132,6 +132,7 @@ namespace LeftUsbGuard
         [DataMember] public int PollIntervalMs;
         [DataMember] public bool ShowAllEvents;
         [DataMember] public string IgnoredVidPids;
+        [DataMember] public bool TrayHintShown;
 
         public AppConfig()
         {
@@ -156,6 +157,7 @@ namespace LeftUsbGuard
             PollIntervalMs = 2000;
             ShowAllEvents = true;
             IgnoredVidPids = string.Empty;
+            TrayHintShown = false;
         }
 
         public void Normalize()
@@ -184,7 +186,8 @@ namespace LeftUsbGuard
                 DiskErrorCriticalThreshold = DiskErrorCriticalThreshold,
                 PollIntervalMs = PollIntervalMs,
                 ShowAllEvents = ShowAllEvents,
-                IgnoredVidPids = IgnoredVidPids ?? string.Empty
+                IgnoredVidPids = IgnoredVidPids ?? string.Empty,
+                TrayHintShown = TrayHintShown
             };
         }
 

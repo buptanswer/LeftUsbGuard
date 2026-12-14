@@ -99,7 +99,7 @@ namespace LeftUsbGuard
                 Dock = DockStyle.Fill,
                 AutoSize = true,
                 ForeColor = Theme.FgMuted,
-                Text = "请在下方示波区持续匀速画圈移动鼠标 5~10 秒（仅前台 Raw Input 采样、自动锁定首个移动设备、不注册全局钩子、支持最高 8000Hz，对腾讯 ACE / EAC / Vanguard 等反作弊 100% 友好；点「清零重测」可重新选择设备）：",
+                Text = "请在下方示波区持续匀速画圈移动鼠标 5~10 秒（仅前台 Raw Input 采样、自动锁定首个移动设备、不注册全局钩子或注入进程、支持最高 8000Hz；对常见反作弊低干扰，但具体兼容性仍以游戏官方规则为准；点「清零重测」可重新选择设备）：",
                 Margin = new Padding(0, 0, 0, 10)
             };
             root.Controls.Add(lblHint, 0, 0);

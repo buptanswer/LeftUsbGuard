@@ -21,6 +21,8 @@ namespace LeftUsbGuard
         private bool _suppressAutoStartEvent = false;
         private bool _closeBalloonShown = false;
         private bool _refreshScheduled = false;
+        private bool _trayAttachScheduled = false;
+        private int _activationPending = 0;
 
         private IntPtr _usbNotifyHandle = IntPtr.Zero;
         private IntPtr _hidNotifyHandle = IntPtr.Zero;
@@ -135,15 +137,19 @@ namespace LeftUsbGuard
             // 1. Top Health & Live Port Banner
             _bannerPanel = new Panel
             {
+                // Fixed design height (scaled with the rest of the form for DPI). Letting both the outer
+                // panel and its docked fill children auto-size made WinForms 4.x reserve hundreds of blank
+                // pixels below the text at 200% scaling; only the text/right stacks need to auto-size.
                 Dock = DockStyle.Fill,
-                AutoSize = true,
+                AutoSize = false,
+                Height = 132,
                 BackColor = Theme.BgBannerHealthy,
                 Margin = new Padding(0, 0, 0, 10)
             };
             var bannerWrapper = new TableLayoutPanel
             {
                 Dock = DockStyle.Fill,
-                AutoSize = true,
+                AutoSize = false,
                 ColumnCount = 3,
                 RowCount = 1,
                 BackColor = Color.Transparent,
@@ -162,8 +168,9 @@ namespace LeftUsbGuard
 
             var bannerTextStack = new TableLayoutPanel
             {
-                Dock = DockStyle.Fill,
+                Dock = DockStyle.Top,
                 AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
                 ColumnCount = 1,
                 RowCount = 4,
                 BackColor = Color.Transparent,
@@ -210,6 +217,7 @@ namespace LeftUsbGuard
             var bannerRight = new FlowLayoutPanel
             {
                 AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
                 FlowDirection = FlowDirection.TopDown,
                 WrapContents = false,
                 Padding = new Padding(0, 14, 14, 10),
@@ -560,11 +568,40 @@ namespace LeftUsbGuard
             {
                 Icon = _iconHealthy,
                 Text = "LeftUsbGuard：正常运行",
-                ContextMenuStrip = _trayMenu,
-                Visible = true
+                ContextMenuStrip = _trayMenu
             };
             _trayIcon.DoubleClick += (s, e) => ShowAndActivate();
             _trayIcon.BalloonTipClicked += (s, e) => ShowAndActivate();
+        }
+
+        private void ScheduleTrayAttach()
+        {
+            // Attach only after the form handle exists and the WinForms message pump is running. This
+            // avoids depending on NotifyIcon behaviour before Application.Run (notably for --minimized)
+            // and makes the registration deterministic for both the normal and hidden startup paths.
+            if (_trayAttachScheduled || IsDisposed || _trayIcon == null) return;
+            if (!IsHandleCreated) return;
+            _trayAttachScheduled = true;
+            try
+            {
+                BeginInvoke(new Action(AttachTrayIcon));
+            }
+            catch
+            {
+                _trayAttachScheduled = false;
+            }
+        }
+
+        private void AttachTrayIcon()
+        {
+            _trayAttachScheduled = false;
+            if (IsDisposed || _trayIcon == null) return;
+            try
+            {
+                if (!_trayIcon.Visible)
+                    _trayIcon.Visible = true;
+            }
+            catch { }
         }
 
         private void OpenPortPicker()
@@ -706,11 +743,19 @@ namespace LeftUsbGuard
         public void ShowAndActivate()
         {
             if (IsDisposed) return;
-            if (InvokeRequired)
+            if (!IsHandleCreated || InvokeRequired)
             {
-                try { BeginInvoke(new Action(ShowAndActivate)); } catch { }
+                // A second instance can signal us while the UI thread is still starting up and has not
+                // created its handle yet. Remember the request in that window instead of calling Show()
+                // on the background wake thread (which would create the window on the wrong thread).
+                System.Threading.Interlocked.Exchange(ref _activationPending, 1);
+                if (IsHandleCreated)
+                {
+                    try { BeginInvoke(new Action(ShowAndActivate)); } catch { }
+                }
                 return;
             }
+            System.Threading.Interlocked.Exchange(ref _activationPending, 0);
             _allowVisible = true;
             Show();
             if (WindowState == FormWindowState.Minimized)
@@ -730,6 +775,11 @@ namespace LeftUsbGuard
             {
                 SyncStaleAutoStartPathIfNeeded();
                 RefreshAllUi();
+                ScheduleTrayAttach();
+            }
+            if (System.Threading.Interlocked.Exchange(ref _activationPending, 0) == 1)
+            {
+                try { BeginInvoke(new Action(ShowAndActivate)); } catch { }
             }
         }
 
@@ -816,15 +866,51 @@ namespace LeftUsbGuard
             {
                 e.Cancel = true;
                 Hide();
-                if (!_closeBalloonShown && _engine.Config.NotificationsEnabled)
+                if (!_engine.Config.TrayHintShown)
                 {
                     _closeBalloonShown = true;
-                    _trayIcon.ShowBalloonTip(2500, "LeftUsbGuard 仍在后台守护",
-                        "已最小化到右下角托盘继续监测物理 USB 端口，右键托盘图标可完全退出。", ToolTipIcon.Info);
+                    try { BeginInvoke(new Action(ShowTrayLocationHintIfNeeded)); } catch { }
+                }
+                else if (!_closeBalloonShown && _engine.Config.NotificationsEnabled)
+                {
+                    _closeBalloonShown = true;
+                    ShowTrayBalloon(2500, "LeftUsbGuard 仍在后台守护",
+                        "窗口已隐藏，监测继续进行。点击托盘里的彩色圆点可恢复窗口；再次运行 LeftUsbGuard.exe 也能唤回窗口。",
+                        ToolTipIcon.Info);
                 }
                 return;
             }
             base.OnFormClosing(e);
+        }
+
+        private void ShowTrayLocationHintIfNeeded()
+        {
+            try
+            {
+                AppConfig current = _engine.Config;
+                if (current.TrayHintShown) return;
+
+                AppConfig cfg = current.Clone();
+                cfg.TrayHintShown = true;
+                _engine.ApplyConfig(cfg);
+
+                using (var dlg = new TrayHintDialog())
+                    dlg.ShowDialog();
+            }
+            catch (Exception ex) { AppStorage.LogCrash("TrayHint", ex); }
+        }
+
+        private void ShowTrayBalloon(int timeoutMs, string title, string body, ToolTipIcon icon)
+        {
+            if (IsDisposed || _trayIcon == null) return;
+            try
+            {
+                // WinForms/.NET Framework caps balloon title/text lengths; a long custom port alias or
+                // system-log message must never raise ArgumentException on the UI thread.
+                _trayIcon.ShowBalloonTip(timeoutMs, Truncate(title ?? string.Empty, 60),
+                    Truncate(body ?? string.Empty, 250), icon);
+            }
+            catch { }
         }
 
         protected override void WndProc(ref Message m)
@@ -901,7 +987,7 @@ namespace LeftUsbGuard
                 BeginInvoke(new Action(() =>
                 {
                     ToolTipIcon tipIcon = args.Severity == EventSeverity.Critical ? ToolTipIcon.Error : ToolTipIcon.Warning;
-                    _trayIcon.ShowBalloonTip(6000, args.Title, args.Body, tipIcon);
+                    ShowTrayBalloon(6000, args.Title, args.Body, tipIcon);
                 }));
             }
             catch { }
@@ -1057,9 +1143,12 @@ namespace LeftUsbGuard
         private void AutoFitDetailColumn()
         {
             if (_eventList == null || _eventList.Columns.Count < 4) return;
-            int fixedWidth = _eventList.Columns[0].Width + _eventList.Columns[1].Width + _eventList.Columns[2].Width + 24;
-            int remain = _eventList.ClientSize.Width - fixedWidth;
-            if (remain > 220) _eventList.Columns[3].Width = remain;
+            int fixedWidth = _eventList.Columns[0].Width + _eventList.Columns[1].Width + _eventList.Columns[2].Width;
+            // Reserve the full (DPI-scaled) vertical scrollbar plus breathing room. The old 24px allowance
+            // was smaller than the scrollbar at 150-200% scaling, which produced a horizontal scrollbar.
+            int reserve = SystemInformation.VerticalScrollBarWidth + 16;
+            int remain = _eventList.ClientSize.Width - fixedWidth - reserve;
+            if (remain > 200) _eventList.Columns[3].Width = remain;
         }
 
         private EventSeverity GetSelectedMinSeverity()
@@ -1101,6 +1190,7 @@ namespace LeftUsbGuard
             {
                 _eventList.EndUpdate();
             }
+            AutoFitDetailColumn();
         }
 
         private void InsertEventRowAtTop(MonitorEvent ev)
@@ -1116,6 +1206,7 @@ namespace LeftUsbGuard
             {
                 _eventList.EndUpdate();
             }
+            AutoFitDetailColumn();
         }
 
         private ListViewItem BuildListViewItem(MonitorEvent ev)
